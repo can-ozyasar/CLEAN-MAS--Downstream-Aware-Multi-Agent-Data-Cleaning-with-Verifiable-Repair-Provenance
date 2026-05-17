@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import pandas as pd
 
+from clean_mas.utils.metadata import feature_columns
+
 
 def profile_dataset(X: pd.DataFrame, top_k: int = 10) -> dict:
-    report = {"n_rows": int(len(X)), "n_columns": int(X.shape[1]), "columns": {}}
-    for col in X.columns:
+    cols = feature_columns(X)
+    report = {"n_rows": int(len(X)), "n_columns": int(len(cols)), "columns": {}}
+    for col in cols:
         s = X[col]
         col_report = {
             "dtype": str(s.dtype),
@@ -32,4 +35,3 @@ def profile_dataset(X: pd.DataFrame, top_k: int = 10) -> dict:
             )
         report["columns"][col] = col_report
     return report
-

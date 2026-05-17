@@ -8,6 +8,7 @@ from typing import Callable
 import pandas as pd
 
 from clean_mas.config import ALLOWED_OPERATIONS
+from clean_mas.utils.metadata import feature_columns
 
 
 def suggest_case_normalization_mapping(X: pd.DataFrame, column: str) -> dict[str, str]:
@@ -87,7 +88,9 @@ def deterministic_repair_planner(profile: dict, X: pd.DataFrame | None = None) -
 
 
 def harmful_repair_candidate(X: pd.DataFrame) -> dict:
-    column = "age" if "age" in X.columns else X.select_dtypes(include=["number"]).columns[0]
+    feature_cols = feature_columns(X)
+    numeric_cols = X[feature_cols].select_dtypes(include=["number"]).columns.tolist()
+    column = "age" if "age" in feature_cols else numeric_cols[0]
     return {
         "operation": "harmful_collapse_numeric_to_median",
         "column": column,
@@ -149,4 +152,3 @@ def llm_repair_planner(
         return []
     candidates = parsed.get("repair_candidates", [])
     return candidates if isinstance(candidates, list) else []
-

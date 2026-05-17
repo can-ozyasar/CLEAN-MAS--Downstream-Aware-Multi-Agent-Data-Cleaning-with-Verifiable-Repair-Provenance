@@ -12,6 +12,8 @@ from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from clean_mas.utils.metadata import feature_columns
+
 
 def _make_one_hot_encoder() -> OneHotEncoder:
     try:
@@ -21,8 +23,9 @@ def _make_one_hot_encoder() -> OneHotEncoder:
 
 
 def get_column_types(X: pd.DataFrame) -> tuple[list[str], list[str]]:
-    categorical_cols = X.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
-    numeric_cols = X.select_dtypes(include=["int64", "float64", "int32", "float32"]).columns.tolist()
+    X_features = X[feature_columns(X)]
+    categorical_cols = X_features.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
+    numeric_cols = X_features.select_dtypes(include=["int64", "float64", "int32", "float32"]).columns.tolist()
     return numeric_cols, categorical_cols
 
 
@@ -95,4 +98,3 @@ def evaluate_model(
     if return_model:
         result["model"] = model
     return result
-

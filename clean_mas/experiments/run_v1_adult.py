@@ -31,6 +31,7 @@ from clean_mas.experiments.clean_mas_loop import (
 )
 from clean_mas.operations.library import op_remove_duplicates
 from clean_mas.utils.io import ensure_dir, save_json, save_table
+from clean_mas.utils.metadata import add_cleanmas_row_id
 from clean_mas.utils.random import set_seed
 from clean_mas.verification.constraints import adult_constraints
 from clean_mas.verification.ledger import summarize_repair_attempts
@@ -96,6 +97,12 @@ def add_result(
                 "cell_repair_recall": 0.0,
                 "cell_repair_f1": 0.0,
                 "cell_exact_repair_accuracy": 0.0,
+                "duplicate_row_corruption_count": 0,
+                "duplicate_source_row_count": 0,
+                "duplicate_extra_rows_before": 0,
+                "duplicate_extra_rows_after": 0,
+                "duplicate_rows_removed": 0,
+                "duplicate_row_removal_recall": 0.0,
             }
         )
     rows.append(row)
@@ -105,6 +112,9 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     set_seed(seed)
     X, y = load_adult()
     X_train, X_val, X_test, y_train, y_val, y_test = make_train_validation_test_split(X, y, seed)
+    X_train = add_cleanmas_row_id(X_train, start=0)
+    X_val = add_cleanmas_row_id(X_val, start=1_000_000)
+    X_test = add_cleanmas_row_id(X_test, start=2_000_000)
 
     X_dirty, y_dirty, corruption_log = make_adult_dirty_train(X_train, y_train, seed)
     save_json(corruption_log, output_dir / "raw" / f"adult_seed_{seed}_corruption_log.json")
@@ -122,7 +132,8 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     start = time.time()
     X_std, y_std = standard_cleaning(X_dirty, y_dirty)
     standard = evaluate_model(X_std, y_std, X_test, y_test, model_type=model_type)
-    add_result(rows, "Standard Cleaning", seed, standard, time.time() - start)
+    standard_repair = compute_cell_intervention_metrics(X_dirty, X_std, corruption_log)
+    add_result(rows, "Standard Cleaning", seed, standard, time.time() - start, repair_metrics=standard_repair)
 
     start = time.time()
     X_single, y_single, ledger_single = run_single_agent_without_verifier(X_dirty, y_dirty)
@@ -245,6 +256,8 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             cell_repair_recall_mean=("cell_repair_recall", "mean"),
             cell_repair_f1_mean=("cell_repair_f1", "mean"),
             cell_exact_repair_accuracy_mean=("cell_exact_repair_accuracy", "mean"),
+            duplicate_row_removal_recall_mean=("duplicate_row_removal_recall", "mean"),
+            duplicate_rows_removed_mean=("duplicate_rows_removed", "mean"),
             runtime_sec_mean=("runtime_sec", "mean"),
         )
         .reset_index()

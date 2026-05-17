@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from clean_mas.config import CLEANMAS_ROW_ID
+
 
 def _json_value(value: Any) -> Any:
     if pd.isna(value):
@@ -16,6 +18,12 @@ def _json_value(value: Any) -> Any:
     if isinstance(value, (np.floating,)):
         return float(value)
     return value
+
+
+def _stable_row_id(X: pd.DataFrame, index_value: Any) -> int:
+    if CLEANMAS_ROW_ID in X.columns:
+        return int(X.at[index_value, CLEANMAS_ROW_ID])
+    return int(index_value)
 
 
 def inject_missing_values(
@@ -41,7 +49,7 @@ def inject_missing_values(
             X_dirty.at[i, col] = np.nan
             logs.append(
                 {
-                    "row_id": int(i),
+                    "row_id": _stable_row_id(X_dirty, i),
                     "column": col,
                     "error_type": "missing_value",
                     "old_value": _json_value(old_value),
@@ -81,7 +89,7 @@ def inject_categorical_inconsistency(
         X_dirty.at[i, column] = new_value
         logs.append(
             {
-                "row_id": int(i),
+                "row_id": _stable_row_id(X_dirty, i),
                 "column": column,
                 "error_type": "categorical_inconsistency",
                 "old_value": _json_value(old_value),
@@ -119,7 +127,7 @@ def inject_numeric_outliers(
         X_dirty.at[i, column] = new_value
         logs.append(
             {
-                "row_id": int(i),
+                "row_id": _stable_row_id(X_dirty, i),
                 "column": column,
                 "error_type": "numeric_outlier",
                 "old_value": _json_value(old_value),
@@ -148,11 +156,11 @@ def inject_duplicates(
     X_dirty = pd.concat([X_base, X_dup], axis=0).reset_index(drop=True)
     y_dirty = pd.concat([y_base, y_dup], axis=0).reset_index(drop=True)
 
-    start = len(X_base)
     logs = [
         {
-            "row_id": int(start + offset),
-            "source_row_id": int(source_idx),
+            "row_position": int(len(X_base) + offset),
+            "source_row_position": int(source_idx),
+            "source_row_id": _stable_row_id(X_base, source_idx),
             "error_type": "duplicate_row",
             "corruption_seed": seed,
             "log_level": "row",
@@ -209,4 +217,3 @@ def make_adult_dirty_train(
     logs.extend(c4)
 
     return X_dirty.reset_index(drop=True), y_dirty.reset_index(drop=True), logs
-

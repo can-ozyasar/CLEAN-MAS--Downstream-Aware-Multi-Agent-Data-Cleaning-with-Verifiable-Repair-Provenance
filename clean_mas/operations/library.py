@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from clean_mas.utils.metadata import feature_columns, is_metadata_column
+
 
 def _base_info(
     operation: str,
@@ -39,6 +41,10 @@ def compute_weighted_edit_cost(info: dict) -> float:
     )
 
 
+def _feature_col_count(X: pd.DataFrame) -> int:
+    return max(1, len(feature_columns(X)))
+
+
 def op_impute_missing(
     X: pd.DataFrame,
     y: pd.Series,
@@ -47,6 +53,8 @@ def op_impute_missing(
 ) -> tuple[pd.DataFrame, pd.Series, dict]:
     if column not in X.columns:
         raise ValueError(f"Unknown column for impute_missing: {column}")
+    if is_metadata_column(column):
+        raise ValueError(f"impute_missing cannot target metadata column: {column}")
     X_new = X.copy()
     before_missing = int(X_new[column].isna().sum())
 
@@ -70,7 +78,7 @@ def op_impute_missing(
     info = _base_info(
         "impute_missing",
         n_rows_before=len(X),
-        n_cols=X.shape[1],
+        n_cols=_feature_col_count(X),
         cell_edits=cell_edits,
         column=column,
         strategy=strategy,
@@ -90,6 +98,8 @@ def op_standardize_category(
 ) -> tuple[pd.DataFrame, pd.Series, dict]:
     if column not in X.columns:
         raise ValueError(f"Unknown column for standardize_category: {column}")
+    if is_metadata_column(column):
+        raise ValueError(f"standardize_category cannot target metadata column: {column}")
     X_new = X.copy()
     before = X_new[column].copy()
     X_new[column] = X_new[column].replace(mapping)
@@ -99,7 +109,7 @@ def op_standardize_category(
     info = _base_info(
         "standardize_category",
         n_rows_before=len(X),
-        n_cols=X.shape[1],
+        n_cols=_feature_col_count(X),
         cell_edits=cell_edits,
         column=column,
         mapping={str(k): str(v) for k, v in mapping.items()},
@@ -115,7 +125,8 @@ def op_remove_duplicates(
     before_n = len(X)
     df = X.copy().reset_index(drop=True)
     df["__target__"] = y.reset_index(drop=True).values
-    df_new = df.drop_duplicates().reset_index(drop=True)
+    duplicate_subset = feature_columns(X) + ["__target__"]
+    df_new = df.drop_duplicates(subset=duplicate_subset).reset_index(drop=True)
     rows_dropped = before_n - len(df_new)
 
     y_new = df_new["__target__"].copy()
@@ -124,10 +135,10 @@ def op_remove_duplicates(
     info = _base_info(
         "remove_duplicates",
         n_rows_before=before_n,
-        n_cols=X.shape[1],
+        n_cols=_feature_col_count(X),
         cell_edits=0,
         rows_dropped=rows_dropped,
-        removed_cell_count=int(rows_dropped * X.shape[1]),
+        removed_cell_count=int(rows_dropped * _feature_col_count(X)),
     )
     info["weighted_edit_cost"] = compute_weighted_edit_cost(info)
     return X_new.reset_index(drop=True), y_new.reset_index(drop=True), info
@@ -141,6 +152,8 @@ def op_cap_outliers_iqr(
 ) -> tuple[pd.DataFrame, pd.Series, dict]:
     if column not in X.columns:
         raise ValueError(f"Unknown column for cap_outliers: {column}")
+    if is_metadata_column(column):
+        raise ValueError(f"cap_outliers cannot target metadata column: {column}")
     if not pd.api.types.is_numeric_dtype(X[column]):
         raise ValueError(f"cap_outliers requires numeric column: {column}")
 
@@ -158,7 +171,7 @@ def op_cap_outliers_iqr(
     info = _base_info(
         "cap_outliers",
         n_rows_before=len(X),
-        n_cols=X.shape[1],
+        n_cols=_feature_col_count(X),
         cell_edits=cell_edits,
         column=column,
         lower=float(lower),
@@ -181,7 +194,7 @@ def op_flag_label_noise(
     info = _base_info(
         "flag_label_noise",
         n_rows_before=len(X),
-        n_cols=X.shape[1],
+        n_cols=_feature_col_count(X),
         cell_edits=0,
         flagged_count=int(flags.sum()),
         flagged_indices=[int(i) for i in flags.index[flags].tolist()],
@@ -198,6 +211,8 @@ def op_harmful_collapse_numeric_to_median(
     """Intentionally harmful candidate used to test Verifier rejection."""
     if column not in X.columns or not pd.api.types.is_numeric_dtype(X[column]):
         raise ValueError(f"harmful median collapse requires numeric column: {column}")
+    if is_metadata_column(column):
+        raise ValueError(f"harmful median collapse cannot target metadata column: {column}")
     X_new = X.copy()
     before = X_new[column].copy()
     median = X_new[column].median()
@@ -207,7 +222,7 @@ def op_harmful_collapse_numeric_to_median(
     info = _base_info(
         "harmful_collapse_numeric_to_median",
         n_rows_before=len(X),
-        n_cols=X.shape[1],
+        n_cols=_feature_col_count(X),
         cell_edits=cell_edits,
         column=column,
         median=float(median),
@@ -240,4 +255,3 @@ def execute_repair_candidate(
         return op_harmful_collapse_numeric_to_median(X, y, column=column)
 
     raise ValueError(f"Unsupported operation: {operation}")
-
