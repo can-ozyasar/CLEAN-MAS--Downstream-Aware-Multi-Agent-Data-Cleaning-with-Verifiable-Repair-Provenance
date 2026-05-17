@@ -8,8 +8,13 @@ harmful repair rejection test, ledger, and result tables.
 from __future__ import annotations
 
 import argparse
+import sys
 import time
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import pandas as pd
 
@@ -18,6 +23,7 @@ from clean_mas.corruption.injectors import make_adult_dirty_train
 from clean_mas.data.adult import load_adult
 from clean_mas.data.splits import make_train_validation_test_split
 from clean_mas.evaluation.modeling import evaluate_model
+from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics
 from clean_mas.experiments.clean_mas_loop import (
     run_clean_mas,
     run_single_agent_without_verifier,
@@ -27,7 +33,7 @@ from clean_mas.operations.library import op_remove_duplicates
 from clean_mas.utils.io import ensure_dir, save_json, save_table
 from clean_mas.utils.random import set_seed
 from clean_mas.verification.constraints import adult_constraints
-from clean_mas.verification.ledger import invalid_repair_rate, rollback_rate
+from clean_mas.verification.ledger import summarize_repair_attempts
 
 
 def standard_cleaning(X: pd.DataFrame, y: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
@@ -36,24 +42,9 @@ def standard_cleaning(X: pd.DataFrame, y: pd.Series) -> tuple[pd.DataFrame, pd.S
 
 
 def summarize_ledger(ledger: list[dict]) -> dict:
-    accepted = sum(1 for entry in ledger if entry.get("decision") == "accept")
-    rejected = sum(1 for entry in ledger if entry.get("decision") == "reject")
-    errors = sum(1 for entry in ledger if entry.get("decision") == "error")
-    llm_calls = 0
-    edit_costs = [
-        (entry.get("operation_info") or {}).get("weighted_edit_cost", 0.0)
-        for entry in ledger
-        if entry.get("operation_info")
-    ]
-    return {
-        "accepted_repairs": accepted,
-        "rejected_repairs": rejected,
-        "error_repairs": errors,
-        "invalid_repair_rate": invalid_repair_rate(ledger),
-        "rollback_rate": rollback_rate(ledger),
-        "mean_weighted_edit_cost": float(sum(edit_costs) / len(edit_costs)) if edit_costs else 0.0,
-        "llm_calls": llm_calls,
-    }
+    summary = summarize_repair_attempts(ledger)
+    summary["llm_calls"] = 0
+    return summary
 
 
 def add_result(
@@ -63,6 +54,7 @@ def add_result(
     metrics: dict,
     runtime_sec: float,
     ledger: list[dict] | None = None,
+    repair_metrics: dict | None = None,
 ) -> None:
     row = {
         "seed": seed,
@@ -77,13 +69,33 @@ def add_result(
     else:
         row.update(
             {
+                "applied_repairs": 0,
                 "accepted_repairs": 0,
                 "rejected_repairs": 0,
                 "error_repairs": 0,
+                "attempted_repairs": 0,
                 "invalid_repair_rate": 0.0,
                 "rollback_rate": 0.0,
-                "mean_weighted_edit_cost": 0.0,
+                "attempted_weighted_edit_cost_mean": 0.0,
+                "applied_weighted_edit_cost_mean": 0.0,
+                "rejected_weighted_edit_cost_mean": 0.0,
                 "llm_calls": 0,
+            }
+        )
+    if repair_metrics is not None:
+        row.update(repair_metrics)
+    else:
+        row.update(
+            {
+                "corrupted_cell_count": 0,
+                "changed_cell_count": 0,
+                "cell_repair_tp": 0,
+                "cell_repair_fp": 0,
+                "cell_repair_fn": 0,
+                "cell_repair_precision": 0.0,
+                "cell_repair_recall": 0.0,
+                "cell_repair_f1": 0.0,
+                "cell_exact_repair_accuracy": 0.0,
             }
         )
     rows.append(row)
@@ -116,13 +128,31 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     X_single, y_single, ledger_single = run_single_agent_without_verifier(X_dirty, y_dirty)
     single = evaluate_model(X_single, y_single, X_test, y_test, model_type=model_type)
     save_json(ledger_single, output_dir / "raw" / f"adult_seed_{seed}_single_agent_ledger.json")
-    add_result(rows, "Single Agent without Verifier", seed, single, time.time() - start, ledger_single)
+    single_repair = compute_cell_intervention_metrics(X_dirty, X_single, corruption_log)
+    add_result(
+        rows,
+        "Single Agent without Verifier",
+        seed,
+        single,
+        time.time() - start,
+        ledger_single,
+        single_repair,
+    )
 
     start = time.time()
     X_nover, y_nover, ledger_nover = run_without_verifier(X_dirty, y_dirty)
     nover = evaluate_model(X_nover, y_nover, X_test, y_test, model_type=model_type)
     save_json(ledger_nover, output_dir / "raw" / f"adult_seed_{seed}_no_verifier_ledger.json")
-    add_result(rows, "Multi-agent without Verifier", seed, nover, time.time() - start, ledger_nover)
+    nover_repair = compute_cell_intervention_metrics(X_dirty, X_nover, corruption_log)
+    add_result(
+        rows,
+        "Multi-agent without Verifier",
+        seed,
+        nover,
+        time.time() - start,
+        ledger_nover,
+        nover_repair,
+    )
 
     start = time.time()
     X_det, y_det, ledger_det = run_clean_mas(
@@ -137,7 +167,44 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     )
     det = evaluate_model(X_det, y_det, X_test, y_test, model_type=model_type)
     save_json(ledger_det, output_dir / "raw" / f"adult_seed_{seed}_deterministic_planner_ledger.json")
-    add_result(rows, "Deterministic Planner + Verifier", seed, det, time.time() - start, ledger_det)
+    det_repair = compute_cell_intervention_metrics(X_dirty, X_det, corruption_log)
+    add_result(
+        rows,
+        "Deterministic Planner + Verifier",
+        seed,
+        det,
+        time.time() - start,
+        ledger_det,
+        det_repair,
+    )
+
+    start = time.time()
+    X_no_down, y_no_down, ledger_no_down = run_clean_mas(
+        X_dirty,
+        y_dirty,
+        X_val,
+        y_val,
+        constraint_fn=adult_constraints,
+        max_repairs=8,
+        model_type=model_type,
+        include_harmful_test=True,
+        use_downstream_objective=False,
+    )
+    no_down = evaluate_model(X_no_down, y_no_down, X_test, y_test, model_type=model_type)
+    save_json(
+        ledger_no_down,
+        output_dir / "raw" / f"adult_seed_{seed}_without_downstream_objective_ledger.json",
+    )
+    no_down_repair = compute_cell_intervention_metrics(X_dirty, X_no_down, corruption_log)
+    add_result(
+        rows,
+        "CLEAN-MAS without Downstream Objective",
+        seed,
+        no_down,
+        time.time() - start,
+        ledger_no_down,
+        no_down_repair,
+    )
 
     start = time.time()
     X_cm, y_cm, ledger_cm = run_clean_mas(
@@ -152,7 +219,8 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     )
     cm = evaluate_model(X_cm, y_cm, X_test, y_test, model_type=model_type)
     save_json(ledger_cm, output_dir / "raw" / f"adult_seed_{seed}_cleanmas_ledger.json")
-    add_result(rows, "CLEAN-MAS Full", seed, cm, time.time() - start, ledger_cm)
+    cm_repair = compute_cell_intervention_metrics(X_dirty, X_cm, corruption_log)
+    add_result(rows, "CLEAN-MAS Full", seed, cm, time.time() - start, ledger_cm, cm_repair)
 
     return rows
 
@@ -169,6 +237,14 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             roc_auc_std=("roc_auc", "std"),
             invalid_repair_rate_mean=("invalid_repair_rate", "mean"),
             rollback_rate_mean=("rollback_rate", "mean"),
+            applied_repairs_mean=("applied_repairs", "mean"),
+            attempted_weighted_edit_cost_mean=("attempted_weighted_edit_cost_mean", "mean"),
+            applied_weighted_edit_cost_mean=("applied_weighted_edit_cost_mean", "mean"),
+            rejected_weighted_edit_cost_mean=("rejected_weighted_edit_cost_mean", "mean"),
+            cell_repair_precision_mean=("cell_repair_precision", "mean"),
+            cell_repair_recall_mean=("cell_repair_recall", "mean"),
+            cell_repair_f1_mean=("cell_repair_f1", "mean"),
+            cell_exact_repair_accuracy_mean=("cell_exact_repair_accuracy", "mean"),
             runtime_sec_mean=("runtime_sec", "mean"),
         )
         .reset_index()

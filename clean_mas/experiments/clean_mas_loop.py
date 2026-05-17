@@ -23,6 +23,7 @@ def run_clean_mas(
     max_repairs: int = 8,
     model_type: str = "logreg",
     include_harmful_test: bool = True,
+    use_downstream_objective: bool = True,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -46,7 +47,8 @@ def run_clean_mas(
             )
             decision, reasons, warnings = accept_repair(
                 verification,
-                reject_intentionally_harmful=True,
+                reject_intentionally_harmful=use_downstream_objective,
+                use_downstream_objective=use_downstream_objective,
             )
             ledger.append(
                 create_ledger_entry(
@@ -60,6 +62,9 @@ def run_clean_mas(
                     agent_name="VerifierTest",
                 )
             )
+            if decision == "accept":
+                X_current = X_candidate.reset_index(drop=True).copy()
+                y_current = y_candidate.reset_index(drop=True).copy()
         except Exception as exc:
             ledger.append(
                 create_ledger_entry(
@@ -99,7 +104,10 @@ def run_clean_mas(
                     op_info,
                     model_type=model_type,
                 )
-                decision, reasons, warnings = accept_repair(verification)
+                decision, reasons, warnings = accept_repair(
+                    verification,
+                    use_downstream_objective=use_downstream_objective,
+                )
                 ledger.append(
                     create_ledger_entry(
                         repair_id,

@@ -51,6 +51,7 @@ def accept_repair(
     max_weighted_edit_cost: float = 0.15,
     max_row_drop_rate: float = 0.10,
     reject_intentionally_harmful: bool = False,
+    use_downstream_objective: bool = True,
 ) -> tuple[str, list[str], list[str]]:
     """Return decision, hard failure reasons, soft warnings."""
     reasons: list[str] = []
@@ -60,7 +61,7 @@ def accept_repair(
     if reject_intentionally_harmful and op_info.get("intentionally_harmful"):
         reasons.append("intentionally_harmful_candidate")
 
-    if verification["delta_macro_f1"] < min_macro_f1_delta:
+    if use_downstream_objective and verification["delta_macro_f1"] < min_macro_f1_delta:
         reasons.append("validation_macro_f1_decreased_too_much")
 
     if verification["constraint_violations_after"] > verification["constraint_violations_before"]:
@@ -78,4 +79,3 @@ def accept_repair(
     if reasons:
         return "reject", reasons, warnings
     return "accept", reasons, warnings
-
