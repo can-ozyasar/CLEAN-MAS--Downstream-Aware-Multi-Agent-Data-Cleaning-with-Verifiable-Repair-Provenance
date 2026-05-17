@@ -16,6 +16,27 @@ def adult_constraints(X: pd.DataFrame) -> dict[str, int]:
     return violations
 
 
+def generic_numeric_constraints(X: pd.DataFrame) -> dict[str, int]:
+    """Conservative numeric extreme-value constraints for generic V2 datasets."""
+    violations: dict[str, int] = {}
+    for col in X.select_dtypes(include=["int64", "float64", "int32", "float32"]).columns:
+        if col.startswith("__cleanmas_"):
+            continue
+        s = X[col].dropna()
+        if s.empty:
+            violations[f"{col}_extreme_outlier"] = 0
+            continue
+        q1 = s.quantile(0.25)
+        q3 = s.quantile(0.75)
+        iqr = q3 - q1
+        if iqr == 0:
+            violations[f"{col}_extreme_outlier"] = 0
+            continue
+        lower = q1 - 5 * iqr
+        upper = q3 + 5 * iqr
+        violations[f"{col}_extreme_outlier"] = int(((X[col] < lower) | (X[col] > upper)).sum())
+    return violations
+
+
 def constraint_violation_count(report: dict[str, int]) -> int:
     return int(sum(report.values()))
-

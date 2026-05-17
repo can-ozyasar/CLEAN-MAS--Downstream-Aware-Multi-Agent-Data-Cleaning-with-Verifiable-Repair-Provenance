@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from clean_mas.config import CLEANMAS_ROW_ID
+from clean_mas.utils.metadata import feature_columns
 
 
 def _json_value(value: Any) -> Any:
@@ -216,4 +217,84 @@ def make_adult_dirty_train(
     X_dirty, y_dirty, c4 = inject_duplicates(X_dirty, y_dirty, rate=0.03, seed=seed + 4)
     logs.extend(c4)
 
+    return X_dirty.reset_index(drop=True), y_dirty.reset_index(drop=True), logs
+
+
+def _make_variant(value: Any) -> str:
+    text = str(value)
+    if any(ch.isalpha() for ch in text):
+        variant = text.lower()
+        if variant != text:
+            return variant
+        return text.upper()
+    return f"{text} "
+
+
+def create_simple_categorical_noise_mapping(
+    X: pd.DataFrame,
+    column: str,
+    max_values: int = 4,
+) -> dict[Any, str]:
+    values = X[column].dropna().value_counts().head(max_values).index.tolist()
+    mapping: dict[Any, str] = {}
+    for value in values:
+        variant = _make_variant(value)
+        if variant != value:
+            mapping[value] = variant
+    return mapping
+
+
+def make_generic_dirty_train(
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    seed: int,
+    missing_rate: float = 0.08,
+    categorical_rate: float = 0.10,
+    outlier_rate: float = 0.02,
+    duplicate_rate: float = 0.03,
+) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
+    """Create a controlled dirty training split for generic tabular datasets."""
+    X_dirty = X_train.reset_index(drop=True).copy()
+    y_dirty = y_train.reset_index(drop=True).copy()
+    logs: list[dict] = []
+    cols = feature_columns(X_dirty)
+    X_features = X_dirty[cols]
+    categorical_cols = X_features.select_dtypes(include=["object", "category", "bool"]).columns.tolist()
+    numeric_cols = X_features.select_dtypes(include=["int64", "float64", "int32", "float32"]).columns.tolist()
+
+    missing_cols = categorical_cols[:2] if categorical_cols else numeric_cols[:2]
+    if missing_cols:
+        X_dirty, c1 = inject_missing_values(
+            X_dirty,
+            columns=missing_cols,
+            rate=missing_rate,
+            seed=seed + 1,
+        )
+        logs.extend(c1)
+
+    if categorical_cols:
+        cat_col = categorical_cols[0]
+        mapping = create_simple_categorical_noise_mapping(X_dirty, cat_col)
+        if mapping:
+            X_dirty, c2 = inject_categorical_inconsistency(
+                X_dirty,
+                column=cat_col,
+                mappings=mapping,
+                rate=categorical_rate,
+                seed=seed + 2,
+            )
+            logs.extend(c2)
+
+    if numeric_cols:
+        X_dirty, c3 = inject_numeric_outliers(
+            X_dirty,
+            column=numeric_cols[0],
+            rate=outlier_rate,
+            multiplier=5.0,
+            seed=seed + 3,
+        )
+        logs.extend(c3)
+
+    X_dirty, y_dirty, c4 = inject_duplicates(X_dirty, y_dirty, rate=duplicate_rate, seed=seed + 4)
+    logs.extend(c4)
     return X_dirty.reset_index(drop=True), y_dirty.reset_index(drop=True), logs
