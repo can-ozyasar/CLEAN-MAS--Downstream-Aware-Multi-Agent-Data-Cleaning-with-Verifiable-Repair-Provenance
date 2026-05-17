@@ -1,0 +1,152 @@
+"""Repair planners for CLEAN-MAS."""
+
+from __future__ import annotations
+
+import json
+from typing import Callable
+
+import pandas as pd
+
+from clean_mas.config import ALLOWED_OPERATIONS
+
+
+def suggest_case_normalization_mapping(X: pd.DataFrame, column: str) -> dict[str, str]:
+    values = X[column].dropna().astype(str).unique()
+    groups: dict[str, list[str]] = {}
+    for value in values:
+        groups.setdefault(value.lower().strip(), []).append(value)
+
+    mapping: dict[str, str] = {}
+    for variants in groups.values():
+        if len(variants) <= 1:
+            continue
+        canonical = max(variants, key=lambda v: int((X[column].astype(str) == v).sum()))
+        for value in variants:
+            if value != canonical:
+                mapping[value] = canonical
+    return mapping
+
+
+def deterministic_repair_planner(profile: dict, X: pd.DataFrame | None = None) -> list[dict]:
+    candidates: list[dict] = []
+    for col, info in profile["columns"].items():
+        dtype = info.get("dtype", "")
+        if info.get("missing_rate", 0.0) > 0:
+            strategy = "median" if any(x in dtype for x in ["int", "float"]) else "most_frequent"
+            candidates.append(
+                {
+                    "operation": "impute_missing",
+                    "column": col,
+                    "parameters": {"strategy": strategy},
+                    "risk": "low",
+                    "reason": "missing values detected",
+                }
+            )
+
+        if any(x in dtype for x in ["int", "float"]):
+            q1 = info.get("q1")
+            q3 = info.get("q3")
+            max_value = info.get("max")
+            min_value = info.get("min")
+            if q1 is not None and q3 is not None and max_value is not None and min_value is not None:
+                iqr = q3 - q1
+                if iqr > 0 and (max_value > q3 + 5 * iqr or min_value < q1 - 5 * iqr):
+                    candidates.append(
+                        {
+                            "operation": "cap_outliers",
+                            "column": col,
+                            "parameters": {"factor": 3.0},
+                            "risk": "medium",
+                            "reason": "extreme numeric outliers detected",
+                        }
+                    )
+
+        if X is not None and X[col].dtype == object:
+            mapping = suggest_case_normalization_mapping(X, col)
+            if mapping:
+                candidates.append(
+                    {
+                        "operation": "standardize_category",
+                        "column": col,
+                        "parameters": {"mapping": mapping},
+                        "risk": "low",
+                        "reason": "case variants detected",
+                    }
+                )
+
+    candidates.append(
+        {
+            "operation": "remove_duplicates",
+            "column": None,
+            "parameters": {},
+            "risk": "low",
+            "reason": "check exact duplicates",
+        }
+    )
+    return candidates[:8]
+
+
+def harmful_repair_candidate(X: pd.DataFrame) -> dict:
+    column = "age" if "age" in X.columns else X.select_dtypes(include=["number"]).columns[0]
+    return {
+        "operation": "harmful_collapse_numeric_to_median",
+        "column": column,
+        "parameters": {},
+        "risk": "high",
+        "reason": "intentional harmful verifier rejection test",
+    }
+
+
+def build_repair_planner_prompt(profile_report: dict, allowed_operations: list[str] | None = None) -> str:
+    allowed_operations = allowed_operations or ALLOWED_OPERATIONS
+    compact_profile = {
+        "n_rows": profile_report["n_rows"],
+        "n_columns": profile_report["n_columns"],
+        "columns": profile_report["columns"],
+    }
+    return f"""
+You are a strict JSON-producing data cleaning repair planner.
+
+Allowed operations:
+{allowed_operations}
+
+Return ONLY valid JSON with this schema:
+{{
+  "repair_candidates": [
+    {{
+      "operation": "one allowed operation",
+      "column": "column name or null",
+      "parameters": {{}},
+      "risk": "low|medium|high",
+      "reason": "short reason"
+    }}
+  ]
+}}
+
+Dataset profile:
+{json.dumps(compact_profile, default=str)[:12000]}
+""".strip()
+
+
+def parse_json_safely(text: str) -> dict:
+    try:
+        start = text.find("{")
+        end = text.rfind("}") + 1
+        if start < 0 or end <= start:
+            raise ValueError("No JSON object found")
+        return json.loads(text[start:end])
+    except Exception as exc:
+        return {"parse_error": str(exc), "raw": text}
+
+
+def llm_repair_planner(
+    profile: dict,
+    generate_fn: Callable[[str], str],
+) -> list[dict]:
+    prompt = build_repair_planner_prompt(profile)
+    parsed = parse_json_safely(generate_fn(prompt))
+    if "parse_error" in parsed:
+        return []
+    candidates = parsed.get("repair_candidates", [])
+    return candidates if isinstance(candidates, list) else []
+
