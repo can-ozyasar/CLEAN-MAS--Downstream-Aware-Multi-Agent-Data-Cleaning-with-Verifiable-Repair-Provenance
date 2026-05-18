@@ -30,6 +30,7 @@ class HuggingFaceLLMPlanner:
         max_new_tokens: int = 512,
         use_4bit: bool = False,
         device: str = "auto",
+        trust_remote_code: bool = False,
         fallback_to_deterministic: bool = True,
     ) -> None:
         self.model_name = model_name
@@ -37,6 +38,7 @@ class HuggingFaceLLMPlanner:
         self.use_4bit = use_4bit
         self.requested_device = device
         self.resolved_device = "unknown"
+        self.trust_remote_code = trust_remote_code
         self.fallback_to_deterministic = fallback_to_deterministic
         self.calls = 0
         self.failures = 0
@@ -88,10 +90,13 @@ class HuggingFaceLLMPlanner:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
-            self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, trust_remote_code=True)
+            self.tokenizer = AutoTokenizer.from_pretrained(
+                self.model_name,
+                trust_remote_code=self.trust_remote_code,
+            )
             self.resolved_device = self._resolve_device(torch)
             kwargs = {
-                "trust_remote_code": True,
+                "trust_remote_code": self.trust_remote_code,
                 "attn_implementation": "eager",
             }
             if self.resolved_device == "cuda":
@@ -113,6 +118,8 @@ class HuggingFaceLLMPlanner:
             self.model = AutoModelForCausalLM.from_pretrained(self.model_name, **kwargs)
             if self.resolved_device == "cpu":
                 self.model.to("cpu")
+            if hasattr(self.model, "config"):
+                self.model.config.use_cache = False
             self.model.eval()
             self.load_failed = False
         except Exception as exc:
@@ -154,6 +161,7 @@ class HuggingFaceLLMPlanner:
                 **inputs,
                 max_new_tokens=self.max_new_tokens,
                 do_sample=False,
+                use_cache=False,
                 pad_token_id=self.tokenizer.eos_token_id,
             )
         generated = outputs[0][inputs.input_ids.shape[-1] :]
