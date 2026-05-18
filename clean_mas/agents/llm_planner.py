@@ -29,11 +29,14 @@ class HuggingFaceLLMPlanner:
         model_name: str,
         max_new_tokens: int = 512,
         use_4bit: bool = False,
+        device: str = "auto",
         fallback_to_deterministic: bool = True,
     ) -> None:
         self.model_name = model_name
         self.max_new_tokens = max_new_tokens
         self.use_4bit = use_4bit
+        self.requested_device = device
+        self.resolved_device = "unknown"
         self.fallback_to_deterministic = fallback_to_deterministic
         self.calls = 0
         self.failures = 0
@@ -44,14 +47,35 @@ class HuggingFaceLLMPlanner:
         self.model = None
         self._load_model()
 
+    def _resolve_device(self, torch) -> str:
+        requested = self.requested_device.lower()
+        if requested in {"cpu", "cuda"}:
+            return requested
+        if not torch.cuda.is_available():
+            return "cpu"
+        major, _minor = torch.cuda.get_device_capability(0)
+        if major < 7:
+            warnings.warn(
+                "CUDA GPU capability is below sm_70; forcing CPU to avoid incompatible PyTorch kernels. "
+                "For real LLM speed on Kaggle, switch accelerator to T4 or newer."
+            )
+            return "cpu"
+        return "cuda"
+
     def _load_model(self) -> None:
         try:
             import torch
             from transformers import AutoModelForCausalLM, AutoTokenizer
 
             self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, trust_remote_code=True)
-            kwargs = {"device_map": "auto", "trust_remote_code": True}
-            if self.use_4bit:
+            self.resolved_device = self._resolve_device(torch)
+            kwargs = {
+                "trust_remote_code": True,
+                "attn_implementation": "eager",
+            }
+            if self.resolved_device == "cuda":
+                kwargs["device_map"] = "auto"
+            if self.use_4bit and self.resolved_device == "cuda":
                 try:
                     from transformers import BitsAndBytesConfig
 
@@ -63,9 +87,11 @@ class HuggingFaceLLMPlanner:
                 except Exception as exc:
                     warnings.warn(f"4-bit quantization unavailable, loading normally: {exc}")
             else:
-                kwargs["torch_dtype"] = torch.float16 if torch.cuda.is_available() else torch.float32
+                kwargs["dtype"] = torch.float16 if self.resolved_device == "cuda" else torch.float32
 
             self.model = AutoModelForCausalLM.from_pretrained(self.model_name, **kwargs)
+            if self.resolved_device == "cpu":
+                self.model.to("cpu")
             self.model.eval()
             self.load_failed = False
         except Exception as exc:

@@ -514,6 +514,7 @@ def main() -> None:
     parser.add_argument("--llm-model", default="microsoft/Phi-3.5-mini-instruct")
     parser.add_argument("--llm-max-new-tokens", type=int, default=512)
     parser.add_argument("--llm-4bit", action="store_true")
+    parser.add_argument("--llm-device", choices=["auto", "cuda", "cpu"], default="auto")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -529,6 +530,7 @@ def main() -> None:
             model_name=args.llm_model,
             max_new_tokens=args.llm_max_new_tokens,
             use_4bit=args.llm_4bit,
+            device=args.llm_device,
             fallback_to_deterministic=True,
         )
         save_json(
@@ -536,6 +538,8 @@ def main() -> None:
                 "model_name": args.llm_model,
                 "max_new_tokens": args.llm_max_new_tokens,
                 "use_4bit": args.llm_4bit,
+                "requested_device": args.llm_device,
+                "resolved_device": getattr(llm_planner, "resolved_device", "unknown"),
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
             },
