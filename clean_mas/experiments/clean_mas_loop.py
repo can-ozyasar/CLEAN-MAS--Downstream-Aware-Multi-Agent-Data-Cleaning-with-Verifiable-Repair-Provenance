@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Callable
 
 import pandas as pd
@@ -11,6 +12,27 @@ from clean_mas.agents.profiling import profile_dataset
 from clean_mas.operations.library import execute_repair_candidate
 from clean_mas.verification.ledger import create_ledger_entry
 from clean_mas.verification.verifier import accept_repair, verifier_evaluate
+
+
+def candidate_signature(candidate: dict) -> str:
+    """Stable signature for repeat-suppression within one run."""
+    payload = {
+        "operation": candidate.get("operation"),
+        "column": candidate.get("column"),
+        "parameters": candidate.get("parameters") or {},
+    }
+    return json.dumps(payload, sort_keys=True, default=str)
+
+
+def is_no_op_operation(operation_info: dict | None) -> bool:
+    if not operation_info:
+        return False
+    return (
+        int(operation_info.get("cell_edits", 0)) == 0
+        and int(operation_info.get("rows_dropped", 0)) == 0
+        and int(operation_info.get("label_changes", 0)) == 0
+        and int(operation_info.get("flagged_count", 0)) == 0
+    )
 
 
 def run_clean_mas(
@@ -29,6 +51,7 @@ def run_clean_mas(
     y_current = y_dirty.reset_index(drop=True).copy()
     ledger: list[dict] = []
     planner_fn = planner_fn or deterministic_repair_planner
+    blocked_signatures: set[str] = set()
 
     if include_harmful_test:
         candidate = harmful_repair_candidate(X_current)
@@ -85,7 +108,12 @@ def run_clean_mas(
             break
 
         accepted_any = False
+        attempted_any = False
         for idx, candidate in enumerate(candidates):
+            signature = candidate_signature(candidate)
+            if signature in blocked_signatures:
+                continue
+            attempted_any = True
             repair_id = f"R-{step:03d}-{idx:03d}"
             try:
                 X_candidate, y_candidate, op_info = execute_repair_candidate(
@@ -108,6 +136,10 @@ def run_clean_mas(
                     verification,
                     use_downstream_objective=use_downstream_objective,
                 )
+                if decision == "accept" and is_no_op_operation(op_info):
+                    decision = "no_op"
+                    reasons = ["no_effect_on_dataset"]
+                    blocked_signatures.add(signature)
                 ledger.append(
                     create_ledger_entry(
                         repair_id,
@@ -124,7 +156,10 @@ def run_clean_mas(
                     y_current = y_candidate.reset_index(drop=True).copy()
                     accepted_any = True
                     break
+                if decision == "reject":
+                    blocked_signatures.add(signature)
             except Exception as exc:
+                blocked_signatures.add(signature)
                 ledger.append(
                     create_ledger_entry(
                         repair_id,
@@ -136,7 +171,7 @@ def run_clean_mas(
                     )
                 )
 
-        if not accepted_any:
+        if not accepted_any or not attempted_any:
             break
 
     return X_current, y_current, ledger
@@ -152,14 +187,40 @@ def run_without_verifier(
     y_current = y_dirty.reset_index(drop=True).copy()
     ledger: list[dict] = []
     planner_fn = planner_fn or deterministic_repair_planner
+    blocked_signatures: set[str] = set()
 
     for step in range(max_repairs):
         candidates = planner_fn(profile_dataset(X_current), X_current)
         if not candidates:
             break
-        candidate = candidates[0]
+        candidate = None
+        signature = None
+        for cand in candidates:
+            cand_signature = candidate_signature(cand)
+            if cand_signature not in blocked_signatures:
+                candidate = cand
+                signature = cand_signature
+                break
+        if candidate is None or signature is None:
+            break
         try:
-            X_current, y_current, op_info = execute_repair_candidate(X_current, y_current, candidate)
+            X_candidate, y_candidate, op_info = execute_repair_candidate(X_current, y_current, candidate)
+            if is_no_op_operation(op_info):
+                blocked_signatures.add(signature)
+                ledger.append(
+                    create_ledger_entry(
+                        f"NV-{step:03d}",
+                        candidate,
+                        op_info,
+                        None,
+                        "no_op",
+                        reasons=["no_effect_on_dataset"],
+                        agent_name="NoVerifier",
+                    )
+                )
+                continue
+            X_current = X_candidate.reset_index(drop=True).copy()
+            y_current = y_candidate.reset_index(drop=True).copy()
             ledger.append(
                 create_ledger_entry(
                     f"NV-{step:03d}",
@@ -171,6 +232,7 @@ def run_without_verifier(
                 )
             )
         except Exception as exc:
+            blocked_signatures.add(signature)
             ledger.append(
                 create_ledger_entry(
                     f"NV-{step:03d}",
@@ -206,16 +268,21 @@ def run_single_agent_without_verifier(
     candidate = candidates[0]
     try:
         X_after, y_after, op_info = execute_repair_candidate(X_current, y_current, candidate)
+        decision = "no_op" if is_no_op_operation(op_info) else "applied_without_verifier"
+        reasons = ["no_effect_on_dataset"] if decision == "no_op" else []
         ledger = [
             create_ledger_entry(
                 "SA-000",
                 candidate,
                 op_info,
                 None,
-                "applied_without_verifier",
+                decision,
+                reasons=reasons,
                 agent_name="SingleAgent",
             )
         ]
+        if decision == "no_op":
+            return X_current, y_current, ledger
         return X_after.reset_index(drop=True), y_after.reset_index(drop=True), ledger
     except Exception as exc:
         ledger = [

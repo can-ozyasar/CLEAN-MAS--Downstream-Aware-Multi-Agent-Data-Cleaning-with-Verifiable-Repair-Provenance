@@ -5,7 +5,8 @@ from __future__ import annotations
 import time
 
 APPLIED_DECISIONS = {"accept", "accepted_without_verifier", "applied_without_verifier"}
-ATTEMPT_DECISIONS = APPLIED_DECISIONS | {"reject", "error"}
+NO_OP_DECISIONS = {"no_op"}
+ATTEMPT_DECISIONS = APPLIED_DECISIONS | NO_OP_DECISIONS | {"reject", "error"}
 
 
 def create_ledger_entry(
@@ -51,6 +52,7 @@ def rollback_rate(ledger: list[dict]) -> float:
 
 def summarize_repair_attempts(ledger: list[dict]) -> dict:
     applied = [entry for entry in ledger if entry.get("decision") in APPLIED_DECISIONS]
+    no_ops = [entry for entry in ledger if entry.get("decision") in NO_OP_DECISIONS]
     rejected = [entry for entry in ledger if entry.get("decision") == "reject"]
     errors = [entry for entry in ledger if entry.get("decision") == "error"]
     attempts = [entry for entry in ledger if entry.get("decision") in ATTEMPT_DECISIONS]
@@ -70,6 +72,7 @@ def summarize_repair_attempts(ledger: list[dict]) -> dict:
         "applied_repairs": len(applied),
         "accepted_repairs": len(applied),
         "rejected_repairs": len(rejected),
+        "no_op_repairs": len(no_ops),
         "error_repairs": len(errors),
         "attempted_repairs": len(attempts),
         "invalid_repair_rate": invalid_repair_rate(ledger),

@@ -60,6 +60,7 @@ def empty_repair_summary() -> dict:
         "applied_repairs": 0,
         "accepted_repairs": 0,
         "rejected_repairs": 0,
+        "no_op_repairs": 0,
         "error_repairs": 0,
         "attempted_repairs": 0,
         "invalid_repair_rate": 0.0,
@@ -280,6 +281,7 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             invalid_repair_rate_mean=("invalid_repair_rate", "mean"),
             rollback_rate_mean=("rollback_rate", "mean"),
             applied_repairs_mean=("applied_repairs", "mean"),
+            no_op_repairs_mean=("no_op_repairs", "mean"),
             attempted_weighted_edit_cost_mean=("attempted_weighted_edit_cost_mean", "mean"),
             applied_weighted_edit_cost_mean=("applied_weighted_edit_cost_mean", "mean"),
             rejected_weighted_edit_cost_mean=("rejected_weighted_edit_cost_mean", "mean"),
@@ -368,4 +370,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
