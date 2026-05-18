@@ -42,10 +42,31 @@ class HuggingFaceLLMPlanner:
         self.failures = 0
         self.last_raw_output = ""
         self.last_error = ""
+        self.events: list[dict] = []
         self.load_failed = False
         self.tokenizer = None
         self.model = None
         self._load_model()
+
+    def _record_event(
+        self,
+        status: str,
+        error: str = "",
+        raw_output: str = "",
+        parsed_count: int = 0,
+        sanitized_count: int = 0,
+    ) -> None:
+        self.events.append(
+            {
+                "call_index": self.calls,
+                "status": status,
+                "error": error,
+                "parsed_candidate_count": parsed_count,
+                "sanitized_candidate_count": sanitized_count,
+                "raw_output_excerpt": raw_output[:2000],
+            }
+        )
+        self.events = self.events[-100:]
 
     def _resolve_device(self, torch) -> str:
         requested = self.requested_device.lower()
@@ -133,7 +154,6 @@ class HuggingFaceLLMPlanner:
                 **inputs,
                 max_new_tokens=self.max_new_tokens,
                 do_sample=False,
-                temperature=0.0,
                 pad_token_id=self.tokenizer.eos_token_id,
             )
         generated = outputs[0][inputs.input_ids.shape[-1] :]
@@ -145,6 +165,10 @@ class HuggingFaceLLMPlanner:
         if self.model is None or self.tokenizer is None:
             self.calls += 1
             self.failures += 1
+            self._record_event(
+                "fallback_model_not_loaded",
+                error=self.last_error or "LLM model is not loaded",
+            )
             return deterministic_repair_planner(profile, X) if self.fallback_to_deterministic else []
 
         prompt = build_repair_planner_prompt(profile, ALLOWED_OPERATIONS)
@@ -160,11 +184,26 @@ class HuggingFaceLLMPlanner:
                 raise ValueError("repair_candidates is not a list")
             sanitized = sanitize_repair_candidates(candidates, X)
             if sanitized:
+                self._record_event(
+                    "llm_success",
+                    raw_output=raw,
+                    parsed_count=len(candidates),
+                    sanitized_count=len(sanitized),
+                )
                 return sanitized
+            self._record_event(
+                "fallback_no_executable_candidates",
+                error="LLM produced no executable candidates",
+                raw_output=raw,
+                parsed_count=len(candidates),
+                sanitized_count=0,
+            )
             raise ValueError("LLM produced no executable candidates")
         except Exception as exc:
             self.last_error = str(exc)
             self.failures += 1
+            if not self.events or self.events[-1].get("call_index") != self.calls:
+                self._record_event("fallback_error", error=str(exc), raw_output=self.last_raw_output)
             if self.fallback_to_deterministic:
                 return deterministic_repair_planner(profile, X)
             return []

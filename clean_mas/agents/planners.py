@@ -197,6 +197,15 @@ Return ONLY valid JSON with this schema:
   ]
 }}
 
+Use only these exact operation names:
+- impute_missing: column must be one existing column; parameters must be {{"strategy": "median"|"mean"|"most_frequent"}}
+- cap_outliers: column must be numeric; parameters must be {{"factor": 3.0}}
+- standardize_category: column must be categorical; parameters may be {{"mapping": {{}}}}
+- remove_duplicates: column must be null; parameters must be {{}}
+- flag_label_noise: parameters must be {{"suspicious_indices": []}}
+
+Do not invent operation names. Do not include Markdown. Do not include explanations outside JSON.
+
 Dataset profile:
 {json.dumps(compact_profile, default=str)[:12000]}
 """.strip()

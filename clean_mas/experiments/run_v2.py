@@ -449,7 +449,10 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             invalid_repair_rate_mean=("invalid_repair_rate", "mean"),
             rollback_rate_mean=("rollback_rate", "mean"),
             applied_repairs_mean=("applied_repairs", "mean"),
+            rejected_repairs_mean=("rejected_repairs", "mean"),
             no_op_repairs_mean=("no_op_repairs", "mean"),
+            error_repairs_mean=("error_repairs", "mean"),
+            attempted_repairs_mean=("attempted_repairs", "mean"),
             attempted_weighted_edit_cost_mean=("attempted_weighted_edit_cost_mean", "mean"),
             applied_weighted_edit_cost_mean=("applied_weighted_edit_cost_mean", "mean"),
             rejected_weighted_edit_cost_mean=("rejected_weighted_edit_cost_mean", "mean"),
@@ -560,6 +563,23 @@ def main() -> None:
                     include_deterministic_methods=args.planner in {"deterministic", "both"},
                 )
             )
+
+    if llm_planner is not None:
+        save_json(
+            {
+                "model_name": args.llm_model,
+                "max_new_tokens": args.llm_max_new_tokens,
+                "use_4bit": args.llm_4bit,
+                "requested_device": args.llm_device,
+                "resolved_device": getattr(llm_planner, "resolved_device", "unknown"),
+                "load_failed": getattr(llm_planner, "load_failed", False),
+                "load_error": getattr(llm_planner, "last_error", ""),
+                "total_calls": getattr(llm_planner, "calls", 0),
+                "total_failures": getattr(llm_planner, "failures", 0),
+                "events": getattr(llm_planner, "events", []),
+            },
+            output_dir / "raw" / "llm_planner_trace.json",
+        )
 
     results = pd.DataFrame(all_rows)
     save_table(results, output_dir / "tables" / "v2_results.csv")
