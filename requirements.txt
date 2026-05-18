@@ -4,3 +4,6 @@ scikit-learn
 matplotlib
 ucimlrepo
 openml
+transformers
+accelerate
+sentencepiece

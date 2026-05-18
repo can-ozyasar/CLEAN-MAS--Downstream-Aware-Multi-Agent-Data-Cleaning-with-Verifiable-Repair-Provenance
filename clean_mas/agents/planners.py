@@ -87,6 +87,77 @@ def deterministic_repair_planner(profile: dict, X: pd.DataFrame | None = None) -
     return candidates[:8]
 
 
+def sanitize_repair_candidates(
+    candidates: list[dict],
+    X: pd.DataFrame,
+    max_candidates: int = 8,
+) -> list[dict]:
+    """Validate and complete planner candidates before execution.
+
+    This keeps LLM output inside the closed operation library.
+    """
+    sanitized: list[dict] = []
+    feature_cols = set(feature_columns(X))
+    for raw in candidates:
+        if not isinstance(raw, dict):
+            continue
+        operation = raw.get("operation")
+        if operation not in ALLOWED_OPERATIONS:
+            continue
+        column = raw.get("column")
+        params = raw.get("parameters") or {}
+        if not isinstance(params, dict):
+            params = {}
+
+        if operation != "remove_duplicates":
+            if column not in feature_cols:
+                continue
+        else:
+            column = None
+
+        if operation == "impute_missing":
+            dtype = str(X[column].dtype)
+            default_strategy = "median" if any(x in dtype for x in ["int", "float"]) else "most_frequent"
+            strategy = params.get("strategy", default_strategy)
+            if strategy not in {"most_frequent", "median", "mean"}:
+                strategy = default_strategy
+            params = {"strategy": strategy}
+
+        if operation == "standardize_category":
+            mapping = params.get("mapping")
+            if not isinstance(mapping, dict) or not mapping:
+                mapping = suggest_case_normalization_mapping(X, column)
+            if not mapping:
+                continue
+            params = {"mapping": mapping}
+
+        if operation == "cap_outliers":
+            try:
+                factor = float(params.get("factor", 3.0))
+            except Exception:
+                factor = 3.0
+            params = {"factor": factor}
+
+        if operation == "flag_label_noise":
+            indices = params.get("suspicious_indices", [])
+            if not isinstance(indices, list):
+                indices = []
+            params = {"suspicious_indices": indices}
+
+        sanitized.append(
+            {
+                "operation": operation,
+                "column": column,
+                "parameters": params,
+                "risk": raw.get("risk", "medium"),
+                "reason": raw.get("reason", "planner candidate"),
+            }
+        )
+        if len(sanitized) >= max_candidates:
+            break
+    return sanitized
+
+
 def harmful_repair_candidate(X: pd.DataFrame) -> dict:
     feature_cols = feature_columns(X)
     numeric_cols = X[feature_cols].select_dtypes(include=["number"]).columns.tolist()

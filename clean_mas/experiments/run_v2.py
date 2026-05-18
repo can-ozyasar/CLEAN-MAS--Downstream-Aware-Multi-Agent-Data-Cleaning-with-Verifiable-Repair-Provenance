@@ -23,6 +23,7 @@ from clean_mas.data.openml_generic import load_openml_classification
 from clean_mas.data.splits import make_train_validation_test_split
 from clean_mas.evaluation.modeling import evaluate_model
 from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics
+from clean_mas.agents.llm_planner import HuggingFaceLLMPlanner
 from clean_mas.experiments.clean_mas_loop import (
     run_clean_mas,
     run_single_agent_without_verifier,
@@ -52,6 +53,7 @@ def standard_cleaning(X: pd.DataFrame, y: pd.Series) -> tuple[pd.DataFrame, pd.S
 def summarize_ledger(ledger: list[dict]) -> dict:
     summary = summarize_repair_attempts(ledger)
     summary["llm_calls"] = 0
+    summary["llm_failures"] = 0
     return summary
 
 
@@ -69,6 +71,7 @@ def empty_repair_summary() -> dict:
         "applied_weighted_edit_cost_mean": 0.0,
         "rejected_weighted_edit_cost_mean": 0.0,
         "llm_calls": 0,
+        "llm_failures": 0,
     }
 
 
@@ -101,6 +104,8 @@ def add_result(
     runtime_sec: float,
     ledger: list[dict] | None = None,
     repair_metrics: dict | None = None,
+    llm_calls: int = 0,
+    llm_failures: int = 0,
 ) -> None:
     row = {
         "dataset": dataset,
@@ -112,8 +117,19 @@ def add_result(
         "roc_auc": metrics.get("roc_auc"),
     }
     row.update(summarize_ledger(ledger) if ledger is not None else empty_repair_summary())
+    row["llm_calls"] = llm_calls
+    row["llm_failures"] = llm_failures
     row.update(repair_metrics if repair_metrics is not None else empty_cell_metrics())
     rows.append(row)
+
+
+def planner_call_delta(planner: object | None, before_calls: int, before_failures: int) -> tuple[int, int]:
+    if planner is None:
+        return 0, 0
+    return (
+        int(getattr(planner, "calls", 0)) - before_calls,
+        int(getattr(planner, "failures", 0)) - before_failures,
+    )
 
 
 def run_dataset_seed(
@@ -122,6 +138,8 @@ def run_dataset_seed(
     output_dir: Path,
     model_type: str,
     max_repairs: int,
+    llm_planner: HuggingFaceLLMPlanner | None = None,
+    include_deterministic_methods: bool = True,
 ) -> list[dict]:
     set_seed(seed)
     X, y = spec.loader()
@@ -158,113 +176,263 @@ def run_dataset_seed(
         repair_metrics=standard_repair,
     )
 
-    start = time.time()
-    X_single, y_single, ledger_single = run_single_agent_without_verifier(X_dirty, y_dirty)
-    single = evaluate_model(X_single, y_single, X_test, y_test, model_type=model_type)
-    save_json(ledger_single, output_dir / "raw" / f"{prefix}_single_agent_ledger.json")
-    single_repair = compute_cell_intervention_metrics(X_dirty, X_single, corruption_log)
-    add_result(
-        rows,
-        spec.name,
-        "Single Agent without Verifier",
-        seed,
-        single,
-        time.time() - start,
-        ledger_single,
-        single_repair,
-    )
+    if include_deterministic_methods:
+        start = time.time()
+        X_single, y_single, ledger_single = run_single_agent_without_verifier(X_dirty, y_dirty)
+        single = evaluate_model(X_single, y_single, X_test, y_test, model_type=model_type)
+        save_json(ledger_single, output_dir / "raw" / f"{prefix}_single_agent_ledger.json")
+        single_repair = compute_cell_intervention_metrics(X_dirty, X_single, corruption_log)
+        add_result(
+            rows,
+            spec.name,
+            "Single Agent without Verifier",
+            seed,
+            single,
+            time.time() - start,
+            ledger_single,
+            single_repair,
+        )
 
-    start = time.time()
-    X_nover, y_nover, ledger_nover = run_without_verifier(X_dirty, y_dirty, max_repairs=max_repairs)
-    nover = evaluate_model(X_nover, y_nover, X_test, y_test, model_type=model_type)
-    save_json(ledger_nover, output_dir / "raw" / f"{prefix}_no_verifier_ledger.json")
-    nover_repair = compute_cell_intervention_metrics(X_dirty, X_nover, corruption_log)
-    add_result(
-        rows,
-        spec.name,
-        "Multi-agent without Verifier",
-        seed,
-        nover,
-        time.time() - start,
-        ledger_nover,
-        nover_repair,
-    )
+        start = time.time()
+        X_nover, y_nover, ledger_nover = run_without_verifier(X_dirty, y_dirty, max_repairs=max_repairs)
+        nover = evaluate_model(X_nover, y_nover, X_test, y_test, model_type=model_type)
+        save_json(ledger_nover, output_dir / "raw" / f"{prefix}_no_verifier_ledger.json")
+        nover_repair = compute_cell_intervention_metrics(X_dirty, X_nover, corruption_log)
+        add_result(
+            rows,
+            spec.name,
+            "Multi-agent without Verifier",
+            seed,
+            nover,
+            time.time() - start,
+            ledger_nover,
+            nover_repair,
+        )
 
-    start = time.time()
-    X_det, y_det, ledger_det = run_clean_mas(
-        X_dirty,
-        y_dirty,
-        X_val,
-        y_val,
-        constraint_fn=spec.constraint_fn,
-        max_repairs=max_repairs,
-        model_type=model_type,
-        include_harmful_test=False,
-    )
-    det = evaluate_model(X_det, y_det, X_test, y_test, model_type=model_type)
-    save_json(ledger_det, output_dir / "raw" / f"{prefix}_deterministic_planner_ledger.json")
-    det_repair = compute_cell_intervention_metrics(X_dirty, X_det, corruption_log)
-    add_result(
-        rows,
-        spec.name,
-        "Deterministic Planner + Verifier",
-        seed,
-        det,
-        time.time() - start,
-        ledger_det,
-        det_repair,
-    )
+        start = time.time()
+        X_det, y_det, ledger_det = run_clean_mas(
+            X_dirty,
+            y_dirty,
+            X_val,
+            y_val,
+            constraint_fn=spec.constraint_fn,
+            max_repairs=max_repairs,
+            model_type=model_type,
+            include_harmful_test=False,
+        )
+        det = evaluate_model(X_det, y_det, X_test, y_test, model_type=model_type)
+        save_json(ledger_det, output_dir / "raw" / f"{prefix}_deterministic_planner_ledger.json")
+        det_repair = compute_cell_intervention_metrics(X_dirty, X_det, corruption_log)
+        add_result(
+            rows,
+            spec.name,
+            "Deterministic Planner + Verifier",
+            seed,
+            det,
+            time.time() - start,
+            ledger_det,
+            det_repair,
+        )
 
-    start = time.time()
-    X_no_down, y_no_down, ledger_no_down = run_clean_mas(
-        X_dirty,
-        y_dirty,
-        X_val,
-        y_val,
-        constraint_fn=spec.constraint_fn,
-        max_repairs=max_repairs,
-        model_type=model_type,
-        include_harmful_test=True,
-        use_downstream_objective=False,
-    )
-    no_down = evaluate_model(X_no_down, y_no_down, X_test, y_test, model_type=model_type)
-    save_json(ledger_no_down, output_dir / "raw" / f"{prefix}_without_downstream_objective_ledger.json")
-    no_down_repair = compute_cell_intervention_metrics(X_dirty, X_no_down, corruption_log)
-    add_result(
-        rows,
-        spec.name,
-        "CLEAN-MAS without Downstream Objective",
-        seed,
-        no_down,
-        time.time() - start,
-        ledger_no_down,
-        no_down_repair,
-    )
+        start = time.time()
+        X_no_down, y_no_down, ledger_no_down = run_clean_mas(
+            X_dirty,
+            y_dirty,
+            X_val,
+            y_val,
+            constraint_fn=spec.constraint_fn,
+            max_repairs=max_repairs,
+            model_type=model_type,
+            include_harmful_test=True,
+            use_downstream_objective=False,
+        )
+        no_down = evaluate_model(X_no_down, y_no_down, X_test, y_test, model_type=model_type)
+        save_json(ledger_no_down, output_dir / "raw" / f"{prefix}_without_downstream_objective_ledger.json")
+        no_down_repair = compute_cell_intervention_metrics(X_dirty, X_no_down, corruption_log)
+        add_result(
+            rows,
+            spec.name,
+            "CLEAN-MAS without Downstream Objective",
+            seed,
+            no_down,
+            time.time() - start,
+            ledger_no_down,
+            no_down_repair,
+        )
 
-    start = time.time()
-    X_cm, y_cm, ledger_cm = run_clean_mas(
-        X_dirty,
-        y_dirty,
-        X_val,
-        y_val,
-        constraint_fn=spec.constraint_fn,
-        max_repairs=max_repairs,
-        model_type=model_type,
-        include_harmful_test=True,
-    )
-    cm = evaluate_model(X_cm, y_cm, X_test, y_test, model_type=model_type)
-    save_json(ledger_cm, output_dir / "raw" / f"{prefix}_cleanmas_ledger.json")
-    cm_repair = compute_cell_intervention_metrics(X_dirty, X_cm, corruption_log)
-    add_result(
-        rows,
-        spec.name,
-        "CLEAN-MAS Full",
-        seed,
-        cm,
-        time.time() - start,
-        ledger_cm,
-        cm_repair,
-    )
+        start = time.time()
+        X_cm, y_cm, ledger_cm = run_clean_mas(
+            X_dirty,
+            y_dirty,
+            X_val,
+            y_val,
+            constraint_fn=spec.constraint_fn,
+            max_repairs=max_repairs,
+            model_type=model_type,
+            include_harmful_test=True,
+        )
+        cm = evaluate_model(X_cm, y_cm, X_test, y_test, model_type=model_type)
+        save_json(ledger_cm, output_dir / "raw" / f"{prefix}_cleanmas_ledger.json")
+        cm_repair = compute_cell_intervention_metrics(X_dirty, X_cm, corruption_log)
+        add_result(
+            rows,
+            spec.name,
+            "CLEAN-MAS Full",
+            seed,
+            cm,
+            time.time() - start,
+            ledger_cm,
+            cm_repair,
+        )
+
+    if llm_planner is not None:
+        start = time.time()
+        before_calls = int(getattr(llm_planner, "calls", 0))
+        before_failures = int(getattr(llm_planner, "failures", 0))
+        X_llm_single, y_llm_single, ledger_llm_single = run_single_agent_without_verifier(
+            X_dirty,
+            y_dirty,
+            planner_fn=llm_planner,
+        )
+        llm_single = evaluate_model(X_llm_single, y_llm_single, X_test, y_test, model_type=model_type)
+        save_json(ledger_llm_single, output_dir / "raw" / f"{prefix}_llm_single_agent_ledger.json")
+        llm_single_repair = compute_cell_intervention_metrics(X_dirty, X_llm_single, corruption_log)
+        calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
+        add_result(
+            rows,
+            spec.name,
+            "LLM Single Agent without Verifier",
+            seed,
+            llm_single,
+            time.time() - start,
+            ledger_llm_single,
+            llm_single_repair,
+            llm_calls=calls,
+            llm_failures=failures,
+        )
+
+        start = time.time()
+        before_calls = int(getattr(llm_planner, "calls", 0))
+        before_failures = int(getattr(llm_planner, "failures", 0))
+        X_llm_nover, y_llm_nover, ledger_llm_nover = run_without_verifier(
+            X_dirty,
+            y_dirty,
+            max_repairs=max_repairs,
+            planner_fn=llm_planner,
+        )
+        llm_nover = evaluate_model(X_llm_nover, y_llm_nover, X_test, y_test, model_type=model_type)
+        save_json(ledger_llm_nover, output_dir / "raw" / f"{prefix}_llm_no_verifier_ledger.json")
+        llm_nover_repair = compute_cell_intervention_metrics(X_dirty, X_llm_nover, corruption_log)
+        calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
+        add_result(
+            rows,
+            spec.name,
+            "LLM Multi-agent without Verifier",
+            seed,
+            llm_nover,
+            time.time() - start,
+            ledger_llm_nover,
+            llm_nover_repair,
+            llm_calls=calls,
+            llm_failures=failures,
+        )
+
+        start = time.time()
+        before_calls = int(getattr(llm_planner, "calls", 0))
+        before_failures = int(getattr(llm_planner, "failures", 0))
+        X_llm_det, y_llm_det, ledger_llm_det = run_clean_mas(
+            X_dirty,
+            y_dirty,
+            X_val,
+            y_val,
+            constraint_fn=spec.constraint_fn,
+            planner_fn=llm_planner,
+            max_repairs=max_repairs,
+            model_type=model_type,
+            include_harmful_test=False,
+        )
+        llm_det = evaluate_model(X_llm_det, y_llm_det, X_test, y_test, model_type=model_type)
+        save_json(ledger_llm_det, output_dir / "raw" / f"{prefix}_llm_planner_verifier_ledger.json")
+        llm_det_repair = compute_cell_intervention_metrics(X_dirty, X_llm_det, corruption_log)
+        calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
+        add_result(
+            rows,
+            spec.name,
+            "LLM Planner + Verifier",
+            seed,
+            llm_det,
+            time.time() - start,
+            ledger_llm_det,
+            llm_det_repair,
+            llm_calls=calls,
+            llm_failures=failures,
+        )
+
+        start = time.time()
+        before_calls = int(getattr(llm_planner, "calls", 0))
+        before_failures = int(getattr(llm_planner, "failures", 0))
+        X_llm_no_down, y_llm_no_down, ledger_llm_no_down = run_clean_mas(
+            X_dirty,
+            y_dirty,
+            X_val,
+            y_val,
+            constraint_fn=spec.constraint_fn,
+            planner_fn=llm_planner,
+            max_repairs=max_repairs,
+            model_type=model_type,
+            include_harmful_test=True,
+            use_downstream_objective=False,
+        )
+        llm_no_down = evaluate_model(X_llm_no_down, y_llm_no_down, X_test, y_test, model_type=model_type)
+        save_json(
+            ledger_llm_no_down,
+            output_dir / "raw" / f"{prefix}_llm_without_downstream_objective_ledger.json",
+        )
+        llm_no_down_repair = compute_cell_intervention_metrics(X_dirty, X_llm_no_down, corruption_log)
+        calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
+        add_result(
+            rows,
+            spec.name,
+            "LLM CLEAN-MAS without Downstream Objective",
+            seed,
+            llm_no_down,
+            time.time() - start,
+            ledger_llm_no_down,
+            llm_no_down_repair,
+            llm_calls=calls,
+            llm_failures=failures,
+        )
+
+        start = time.time()
+        before_calls = int(getattr(llm_planner, "calls", 0))
+        before_failures = int(getattr(llm_planner, "failures", 0))
+        X_llm_cm, y_llm_cm, ledger_llm_cm = run_clean_mas(
+            X_dirty,
+            y_dirty,
+            X_val,
+            y_val,
+            constraint_fn=spec.constraint_fn,
+            planner_fn=llm_planner,
+            max_repairs=max_repairs,
+            model_type=model_type,
+            include_harmful_test=True,
+        )
+        llm_cm = evaluate_model(X_llm_cm, y_llm_cm, X_test, y_test, model_type=model_type)
+        save_json(ledger_llm_cm, output_dir / "raw" / f"{prefix}_llm_cleanmas_ledger.json")
+        llm_cm_repair = compute_cell_intervention_metrics(X_dirty, X_llm_cm, corruption_log)
+        calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
+        add_result(
+            rows,
+            spec.name,
+            "LLM CLEAN-MAS Full",
+            seed,
+            llm_cm,
+            time.time() - start,
+            ledger_llm_cm,
+            llm_cm_repair,
+            llm_calls=calls,
+            llm_failures=failures,
+        )
     return rows
 
 
@@ -291,6 +459,8 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             cell_exact_repair_accuracy_mean=("cell_exact_repair_accuracy", "mean"),
             duplicate_row_removal_recall_mean=("duplicate_row_removal_recall", "mean"),
             duplicate_rows_removed_mean=("duplicate_rows_removed", "mean"),
+            llm_calls_mean=("llm_calls", "mean"),
+            llm_failures_mean=("llm_failures", "mean"),
             runtime_sec_mean=("runtime_sec", "mean"),
         )
         .reset_index()
@@ -340,6 +510,10 @@ def main() -> None:
     parser.add_argument("--seeds", nargs="*", type=int, default=SEEDS)
     parser.add_argument("--datasets", nargs="*", default=["adult", "credit_g"])
     parser.add_argument("--max-repairs", type=int, default=8)
+    parser.add_argument("--planner", choices=["deterministic", "llm", "both"], default="deterministic")
+    parser.add_argument("--llm-model", default="microsoft/Phi-3.5-mini-instruct")
+    parser.add_argument("--llm-max-new-tokens", type=int, default=512)
+    parser.add_argument("--llm-4bit", action="store_true")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -348,6 +522,26 @@ def main() -> None:
     ensure_dir(output_dir / "figures")
 
     all_rows: list[dict] = []
+    llm_planner = None
+    if args.planner in {"llm", "both"}:
+        print(f"Loading LLM planner: {args.llm_model}")
+        llm_planner = HuggingFaceLLMPlanner(
+            model_name=args.llm_model,
+            max_new_tokens=args.llm_max_new_tokens,
+            use_4bit=args.llm_4bit,
+            fallback_to_deterministic=True,
+        )
+        save_json(
+            {
+                "model_name": args.llm_model,
+                "max_new_tokens": args.llm_max_new_tokens,
+                "use_4bit": args.llm_4bit,
+                "load_failed": getattr(llm_planner, "load_failed", False),
+                "load_error": getattr(llm_planner, "last_error", ""),
+            },
+            output_dir / "raw" / "llm_planner_config.json",
+        )
+
     for spec in build_dataset_specs(args.datasets):
         for seed in args.seeds:
             print(f"Running V2 dataset={spec.name}, seed={seed}, model={args.model_type}")
@@ -358,6 +552,8 @@ def main() -> None:
                     output_dir,
                     model_type=args.model_type,
                     max_repairs=args.max_repairs,
+                    llm_planner=llm_planner,
+                    include_deterministic_methods=args.planner in {"deterministic", "both"},
                 )
             )
 

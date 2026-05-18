@@ -1,0 +1,144 @@
+"""Optional Hugging Face LLM repair planner for V2.2."""
+
+from __future__ import annotations
+
+import warnings
+
+import pandas as pd
+
+from clean_mas.agents.planners import (
+    build_repair_planner_prompt,
+    deterministic_repair_planner,
+    parse_json_safely,
+    sanitize_repair_candidates,
+)
+from clean_mas.config import ALLOWED_OPERATIONS
+
+
+class HuggingFaceLLMPlanner:
+    """JSON-only repair planner backed by an instruction-tuned HF model.
+
+    The class is intentionally conservative:
+    - It never executes code.
+    - It returns only candidates from the allowed operation library.
+    - It falls back to the deterministic planner when loading/generation fails.
+    """
+
+    def __init__(
+        self,
+        model_name: str,
+        max_new_tokens: int = 512,
+        use_4bit: bool = False,
+        fallback_to_deterministic: bool = True,
+    ) -> None:
+        self.model_name = model_name
+        self.max_new_tokens = max_new_tokens
+        self.use_4bit = use_4bit
+        self.fallback_to_deterministic = fallback_to_deterministic
+        self.calls = 0
+        self.failures = 0
+        self.last_raw_output = ""
+        self.last_error = ""
+        self.load_failed = False
+        self.tokenizer = None
+        self.model = None
+        self._load_model()
+
+    def _load_model(self) -> None:
+        try:
+            import torch
+            from transformers import AutoModelForCausalLM, AutoTokenizer
+
+            self.tokenizer = AutoTokenizer.from_pretrained(self.model_name, trust_remote_code=True)
+            kwargs = {"device_map": "auto", "trust_remote_code": True}
+            if self.use_4bit:
+                try:
+                    from transformers import BitsAndBytesConfig
+
+                    kwargs["quantization_config"] = BitsAndBytesConfig(
+                        load_in_4bit=True,
+                        bnb_4bit_compute_dtype=torch.float16,
+                        bnb_4bit_quant_type="nf4",
+                    )
+                except Exception as exc:
+                    warnings.warn(f"4-bit quantization unavailable, loading normally: {exc}")
+            else:
+                kwargs["torch_dtype"] = torch.float16 if torch.cuda.is_available() else torch.float32
+
+            self.model = AutoModelForCausalLM.from_pretrained(self.model_name, **kwargs)
+            self.model.eval()
+            self.load_failed = False
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.load_failed = True
+            self.failures += 1
+            if not self.fallback_to_deterministic:
+                raise
+            warnings.warn(f"LLM planner load failed; using deterministic fallback: {exc}")
+
+    def _format_prompt(self, prompt: str) -> str:
+        if self.tokenizer is None:
+            return prompt
+        messages = [
+            {
+                "role": "system",
+                "content": "You are a strict JSON-producing data cleaning repair planner.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+        try:
+            return self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        except Exception:
+            return prompt
+
+    def generate(self, prompt: str) -> str:
+        if self.model is None or self.tokenizer is None:
+            raise RuntimeError("LLM model is not loaded")
+        import torch
+
+        formatted = self._format_prompt(prompt)
+        inputs = self.tokenizer([formatted], return_tensors="pt").to(self.model.device)
+        with torch.no_grad():
+            outputs = self.model.generate(
+                **inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+                temperature=0.0,
+                pad_token_id=self.tokenizer.eos_token_id,
+            )
+        generated = outputs[0][inputs.input_ids.shape[-1] :]
+        return self.tokenizer.decode(generated, skip_special_tokens=True)
+
+    def __call__(self, profile: dict, X: pd.DataFrame | None = None) -> list[dict]:
+        if X is None:
+            return []
+        if self.model is None or self.tokenizer is None:
+            self.calls += 1
+            self.failures += 1
+            return deterministic_repair_planner(profile, X) if self.fallback_to_deterministic else []
+
+        prompt = build_repair_planner_prompt(profile, ALLOWED_OPERATIONS)
+        try:
+            self.calls += 1
+            raw = self.generate(prompt)
+            self.last_raw_output = raw
+            parsed = parse_json_safely(raw)
+            if "parse_error" in parsed:
+                raise ValueError(parsed["parse_error"])
+            candidates = parsed.get("repair_candidates", [])
+            if not isinstance(candidates, list):
+                raise ValueError("repair_candidates is not a list")
+            sanitized = sanitize_repair_candidates(candidates, X)
+            if sanitized:
+                return sanitized
+            raise ValueError("LLM produced no executable candidates")
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.failures += 1
+            if self.fallback_to_deterministic:
+                return deterministic_repair_planner(profile, X)
+            return []
