@@ -34,6 +34,8 @@ class HuggingFaceLLMPlanner:
         use_cache: bool = True,
         fallback_to_deterministic: bool = True,
         fallback_on_empty_candidates: bool = False,
+        self_consistency_samples: int = 1,
+        self_consistency_temperature: float = 0.2,
     ) -> None:
         self.model_name = model_name
         self.max_new_tokens = max_new_tokens
@@ -44,6 +46,8 @@ class HuggingFaceLLMPlanner:
         self.use_cache = use_cache
         self.fallback_to_deterministic = fallback_to_deterministic
         self.fallback_on_empty_candidates = fallback_on_empty_candidates
+        self.self_consistency_samples = max(1, int(self_consistency_samples))
+        self.self_consistency_temperature = float(self_consistency_temperature)
         self.calls = 0
         self.failures = 0
         self.last_raw_output = ""
@@ -153,23 +157,46 @@ class HuggingFaceLLMPlanner:
         except Exception:
             return prompt
 
-    def generate(self, prompt: str) -> str:
+    def generate(self, prompt: str, do_sample: bool = False) -> str:
         if self.model is None or self.tokenizer is None:
             raise RuntimeError("LLM model is not loaded")
         import torch
 
         formatted = self._format_prompt(prompt)
         inputs = self.tokenizer([formatted], return_tensors="pt").to(self.model.device)
+        generate_kwargs = {
+            "max_new_tokens": self.max_new_tokens,
+            "do_sample": do_sample,
+            "use_cache": self.use_cache,
+            "pad_token_id": self.tokenizer.eos_token_id,
+        }
+        if do_sample:
+            generate_kwargs["temperature"] = self.self_consistency_temperature
+            generate_kwargs["top_p"] = 0.9
         with torch.no_grad():
             outputs = self.model.generate(
                 **inputs,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-                use_cache=self.use_cache,
-                pad_token_id=self.tokenizer.eos_token_id,
+                **generate_kwargs,
             )
         generated = outputs[0][inputs.input_ids.shape[-1] :]
         return self.tokenizer.decode(generated, skip_special_tokens=True)
+
+    def _dedupe_candidates(self, candidates: list[dict]) -> list[dict]:
+        deduped: list[dict] = []
+        seen: set[str] = set()
+        for candidate in candidates:
+            key = str(
+                {
+                    "operation": candidate.get("operation"),
+                    "column": candidate.get("column"),
+                    "parameters": candidate.get("parameters") or {},
+                }
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(candidate)
+        return deduped
 
     def __call__(self, profile: dict, X: pd.DataFrame | None = None) -> list[dict]:
         if X is None:
@@ -186,20 +213,31 @@ class HuggingFaceLLMPlanner:
         prompt = build_repair_planner_prompt(profile, ALLOWED_OPERATIONS)
         try:
             self.calls += 1
-            raw = self.generate(prompt)
-            self.last_raw_output = raw
-            parsed = parse_json_safely(raw)
-            if "parse_error" in parsed:
-                raise ValueError(parsed["parse_error"])
-            candidates = parsed.get("repair_candidates", [])
-            if not isinstance(candidates, list):
-                raise ValueError("repair_candidates is not a list")
+            raw_outputs: list[str] = []
+            candidates: list[dict] = []
+            parse_errors: list[str] = []
+            for sample_idx in range(self.self_consistency_samples):
+                raw = self.generate(prompt, do_sample=self.self_consistency_samples > 1)
+                raw_outputs.append(raw)
+                parsed = parse_json_safely(raw)
+                if "parse_error" in parsed:
+                    parse_errors.append(parsed["parse_error"])
+                    continue
+                sample_candidates = parsed.get("repair_candidates", [])
+                if not isinstance(sample_candidates, list):
+                    parse_errors.append("repair_candidates is not a list")
+                    continue
+                candidates.extend(sample_candidates)
+            self.last_raw_output = "\n---SAMPLE---\n".join(raw_outputs)
+            if not candidates:
+                raise ValueError("; ".join(parse_errors) if parse_errors else "LLM produced no candidates")
+            candidates = self._dedupe_candidates(candidates)
             sanitized = sanitize_repair_candidates(candidates, X)
             if sanitized:
                 dropped = max(0, len(candidates) - len(sanitized))
                 self._record_event(
                     "llm_success",
-                    raw_output=raw,
+                    raw_output=self.last_raw_output,
                     parsed_count=len(candidates),
                     sanitized_count=len(sanitized),
                     error=f"dropped_by_sanitizer={dropped}" if dropped else "",
@@ -208,7 +246,7 @@ class HuggingFaceLLMPlanner:
             self._record_event(
                 "fallback_no_executable_candidates",
                 error="LLM produced no executable candidates",
-                raw_output=raw,
+                raw_output=self.last_raw_output,
                 parsed_count=len(candidates),
                 sanitized_count=0,
             )

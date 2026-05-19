@@ -140,6 +140,8 @@ def run_dataset_seed(
     max_repairs: int,
     llm_planner: HuggingFaceLLMPlanner | None = None,
     include_deterministic_methods: bool = True,
+    rank_llm_candidates: bool = True,
+    include_memory_ablation: bool = False,
 ) -> list[dict]:
     set_seed(seed)
     X, y = spec.loader()
@@ -293,6 +295,8 @@ def run_dataset_seed(
             X_dirty,
             y_dirty,
             planner_fn=llm_planner,
+            use_repair_memory=True,
+            rank_candidates=rank_llm_candidates,
         )
         llm_single = evaluate_model(X_llm_single, y_llm_single, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_single, output_dir / "raw" / f"{prefix}_llm_single_agent_ledger.json")
@@ -319,6 +323,8 @@ def run_dataset_seed(
             y_dirty,
             max_repairs=max_repairs,
             planner_fn=llm_planner,
+            use_repair_memory=True,
+            rank_candidates=rank_llm_candidates,
         )
         llm_nover = evaluate_model(X_llm_nover, y_llm_nover, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_nover, output_dir / "raw" / f"{prefix}_llm_no_verifier_ledger.json")
@@ -350,6 +356,8 @@ def run_dataset_seed(
             max_repairs=max_repairs,
             model_type=model_type,
             include_harmful_test=False,
+            use_repair_memory=True,
+            rank_candidates=rank_llm_candidates,
         )
         llm_det = evaluate_model(X_llm_det, y_llm_det, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_det, output_dir / "raw" / f"{prefix}_llm_planner_verifier_ledger.json")
@@ -382,6 +390,8 @@ def run_dataset_seed(
             model_type=model_type,
             include_harmful_test=True,
             use_downstream_objective=False,
+            use_repair_memory=True,
+            rank_candidates=rank_llm_candidates,
         )
         llm_no_down = evaluate_model(X_llm_no_down, y_llm_no_down, X_test, y_test, model_type=model_type)
         save_json(
@@ -416,6 +426,8 @@ def run_dataset_seed(
             max_repairs=max_repairs,
             model_type=model_type,
             include_harmful_test=True,
+            use_repair_memory=True,
+            rank_candidates=rank_llm_candidates,
         )
         llm_cm = evaluate_model(X_llm_cm, y_llm_cm, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_cm, output_dir / "raw" / f"{prefix}_llm_cleanmas_ledger.json")
@@ -433,6 +445,39 @@ def run_dataset_seed(
             llm_calls=calls,
             llm_failures=failures,
         )
+        if include_memory_ablation:
+            start = time.time()
+            before_calls = int(getattr(llm_planner, "calls", 0))
+            before_failures = int(getattr(llm_planner, "failures", 0))
+            X_llm_no_mem, y_llm_no_mem, ledger_llm_no_mem = run_clean_mas(
+                X_dirty,
+                y_dirty,
+                X_val,
+                y_val,
+                constraint_fn=spec.constraint_fn,
+                planner_fn=llm_planner,
+                max_repairs=max_repairs,
+                model_type=model_type,
+                include_harmful_test=True,
+                use_repair_memory=False,
+                rank_candidates=rank_llm_candidates,
+            )
+            llm_no_mem = evaluate_model(X_llm_no_mem, y_llm_no_mem, X_test, y_test, model_type=model_type)
+            save_json(ledger_llm_no_mem, output_dir / "raw" / f"{prefix}_llm_cleanmas_no_memory_ledger.json")
+            llm_no_mem_repair = compute_cell_intervention_metrics(X_dirty, X_llm_no_mem, corruption_log)
+            calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
+            add_result(
+                rows,
+                spec.name,
+                "LLM CLEAN-MAS Full without Memory",
+                seed,
+                llm_no_mem,
+                time.time() - start,
+                ledger_llm_no_mem,
+                llm_no_mem_repair,
+                llm_calls=calls,
+                llm_failures=failures,
+            )
     return rows
 
 
@@ -520,6 +565,10 @@ def main() -> None:
     parser.add_argument("--llm-device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--llm-trust-remote-code", action="store_true")
     parser.add_argument("--llm-disable-cache", action="store_true")
+    parser.add_argument("--llm-self-consistency", type=int, default=1)
+    parser.add_argument("--llm-self-consistency-temperature", type=float, default=0.2)
+    parser.add_argument("--disable-candidate-ranking", action="store_true")
+    parser.add_argument("--include-memory-ablation", action="store_true")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -540,6 +589,8 @@ def main() -> None:
             use_cache=not args.llm_disable_cache,
             fallback_to_deterministic=True,
             fallback_on_empty_candidates=False,
+            self_consistency_samples=args.llm_self_consistency,
+            self_consistency_temperature=args.llm_self_consistency_temperature,
         )
         save_json(
             {
@@ -550,6 +601,10 @@ def main() -> None:
                 "resolved_device": getattr(llm_planner, "resolved_device", "unknown"),
                 "trust_remote_code": args.llm_trust_remote_code,
                 "use_cache": not args.llm_disable_cache,
+                "self_consistency_samples": args.llm_self_consistency,
+                "self_consistency_temperature": args.llm_self_consistency_temperature,
+                "candidate_ranking": not args.disable_candidate_ranking,
+                "include_memory_ablation": args.include_memory_ablation,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
             },
@@ -568,6 +623,8 @@ def main() -> None:
                     max_repairs=args.max_repairs,
                     llm_planner=llm_planner,
                     include_deterministic_methods=args.planner in {"deterministic", "both"},
+                    rank_llm_candidates=not args.disable_candidate_ranking,
+                    include_memory_ablation=args.include_memory_ablation,
                 )
             )
 
@@ -581,6 +638,10 @@ def main() -> None:
                 "resolved_device": getattr(llm_planner, "resolved_device", "unknown"),
                 "trust_remote_code": args.llm_trust_remote_code,
                 "use_cache": not args.llm_disable_cache,
+                "self_consistency_samples": args.llm_self_consistency,
+                "self_consistency_temperature": args.llm_self_consistency_temperature,
+                "candidate_ranking": not args.disable_candidate_ranking,
+                "include_memory_ablation": args.include_memory_ablation,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
                 "total_calls": getattr(llm_planner, "calls", 0),

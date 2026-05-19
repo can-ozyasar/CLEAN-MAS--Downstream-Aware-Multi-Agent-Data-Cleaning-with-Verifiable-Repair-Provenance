@@ -119,11 +119,13 @@ def sanitize_repair_candidates(
         if operation == "impute_missing":
             if int(X[column].isna().sum()) == 0:
                 continue
-            dtype = str(X[column].dtype)
-            default_strategy = "median" if any(x in dtype for x in ["int", "float"]) else "most_frequent"
+            is_numeric = pd.api.types.is_numeric_dtype(X[column])
+            default_strategy = "median" if is_numeric else "most_frequent"
             strategy = params.get("strategy", default_strategy)
             if strategy not in {"most_frequent", "median", "mean"}:
                 strategy = default_strategy
+            if not is_numeric and strategy in {"median", "mean"}:
+                strategy = "most_frequent"
             params = {"strategy": strategy}
 
         if operation == "standardize_category":
@@ -159,6 +161,7 @@ def sanitize_repair_candidates(
             indices = params.get("suspicious_indices", [])
             if not isinstance(indices, list):
                 indices = []
+            indices = [int(idx) for idx in indices if isinstance(idx, int) and 0 <= idx < len(X)]
             if not indices:
                 continue
             params = {"suspicious_indices": indices}

@@ -9,6 +9,7 @@ import pandas as pd
 
 from clean_mas.agents.planners import deterministic_repair_planner, harmful_repair_candidate
 from clean_mas.agents.profiling import profile_dataset
+from clean_mas.agents.ranking import rank_repair_candidates
 from clean_mas.operations.library import execute_repair_candidate
 from clean_mas.verification.ledger import create_ledger_entry
 from clean_mas.verification.verifier import accept_repair, verifier_evaluate
@@ -84,6 +85,17 @@ def profile_with_repair_memory(profile: dict, ledger: list[dict], blocked_outcom
     return enriched
 
 
+def maybe_profile_with_memory(
+    profile: dict,
+    ledger: list[dict],
+    blocked_outcome_keys: set[str],
+    use_repair_memory: bool,
+) -> dict:
+    if not use_repair_memory:
+        return profile
+    return profile_with_repair_memory(profile, ledger, blocked_outcome_keys)
+
+
 def is_no_op_operation(operation_info: dict | None) -> bool:
     if not operation_info:
         return False
@@ -106,6 +118,8 @@ def run_clean_mas(
     model_type: str = "logreg",
     include_harmful_test: bool = True,
     use_downstream_objective: bool = True,
+    use_repair_memory: bool = True,
+    rank_candidates: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -163,8 +177,21 @@ def run_clean_mas(
             )
 
     for step in range(max_repairs):
-        profile = profile_with_repair_memory(profile_dataset(X_current), ledger, blocked_outcome_keys)
+        profile = maybe_profile_with_memory(
+            profile_dataset(X_current),
+            ledger,
+            blocked_outcome_keys,
+            use_repair_memory,
+        )
         candidates = planner_fn(profile, X_current)
+        if rank_candidates:
+            candidates = rank_repair_candidates(
+                candidates,
+                X_current,
+                y_current,
+                constraint_fn=constraint_fn,
+                blocked_outcome_keys=blocked_outcome_keys,
+            )
         if not candidates:
             break
 
@@ -173,7 +200,9 @@ def run_clean_mas(
         for idx, candidate in enumerate(candidates):
             signature = candidate_signature(candidate)
             outcome_key = candidate_outcome_key(candidate)
-            if signature in blocked_signatures or outcome_key in blocked_outcome_keys:
+            if signature in blocked_signatures or (
+                use_repair_memory and outcome_key in blocked_outcome_keys
+            ):
                 continue
             attempted_any = True
             repair_id = f"R-{step:03d}-{idx:03d}"
@@ -202,7 +231,8 @@ def run_clean_mas(
                     decision = "no_op"
                     reasons = ["no_effect_on_dataset"]
                     blocked_signatures.add(signature)
-                    blocked_outcome_keys.add(outcome_key)
+                    if use_repair_memory:
+                        blocked_outcome_keys.add(outcome_key)
                 ledger.append(
                     create_ledger_entry(
                         repair_id,
@@ -217,15 +247,18 @@ def run_clean_mas(
                 if decision == "accept":
                     X_current = X_candidate.reset_index(drop=True).copy()
                     y_current = y_candidate.reset_index(drop=True).copy()
-                    blocked_outcome_keys.add(outcome_key)
+                    if use_repair_memory:
+                        blocked_outcome_keys.add(outcome_key)
                     accepted_any = True
                     break
                 if decision == "reject":
                     blocked_signatures.add(signature)
-                    blocked_outcome_keys.add(outcome_key)
+                    if use_repair_memory:
+                        blocked_outcome_keys.add(outcome_key)
             except Exception as exc:
                 blocked_signatures.add(signature)
-                blocked_outcome_keys.add(outcome_key)
+                if use_repair_memory:
+                    blocked_outcome_keys.add(outcome_key)
                 ledger.append(
                     create_ledger_entry(
                         repair_id,
@@ -248,6 +281,8 @@ def run_without_verifier(
     y_dirty: pd.Series,
     max_repairs: int = 8,
     planner_fn: Callable[[dict, pd.DataFrame], list[dict]] | None = None,
+    use_repair_memory: bool = True,
+    rank_candidates: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -257,8 +292,21 @@ def run_without_verifier(
     blocked_outcome_keys: set[str] = set()
 
     for step in range(max_repairs):
-        profile = profile_with_repair_memory(profile_dataset(X_current), ledger, blocked_outcome_keys)
+        profile = maybe_profile_with_memory(
+            profile_dataset(X_current),
+            ledger,
+            blocked_outcome_keys,
+            use_repair_memory,
+        )
         candidates = planner_fn(profile, X_current)
+        if rank_candidates:
+            candidates = rank_repair_candidates(
+                candidates,
+                X_current,
+                y_current,
+                constraint_fn=None,
+                blocked_outcome_keys=blocked_outcome_keys,
+            )
         if not candidates:
             break
         candidate = None
@@ -267,7 +315,9 @@ def run_without_verifier(
         for cand in candidates:
             cand_signature = candidate_signature(cand)
             cand_outcome_key = candidate_outcome_key(cand)
-            if cand_signature not in blocked_signatures and cand_outcome_key not in blocked_outcome_keys:
+            if cand_signature not in blocked_signatures and (
+                not use_repair_memory or cand_outcome_key not in blocked_outcome_keys
+            ):
                 candidate = cand
                 signature = cand_signature
                 outcome_key = cand_outcome_key
@@ -278,7 +328,8 @@ def run_without_verifier(
             X_candidate, y_candidate, op_info = execute_repair_candidate(X_current, y_current, candidate)
             if is_no_op_operation(op_info):
                 blocked_signatures.add(signature)
-                blocked_outcome_keys.add(outcome_key)
+                if use_repair_memory:
+                    blocked_outcome_keys.add(outcome_key)
                 ledger.append(
                     create_ledger_entry(
                         f"NV-{step:03d}",
@@ -293,7 +344,8 @@ def run_without_verifier(
                 continue
             X_current = X_candidate.reset_index(drop=True).copy()
             y_current = y_candidate.reset_index(drop=True).copy()
-            blocked_outcome_keys.add(outcome_key)
+            if use_repair_memory:
+                blocked_outcome_keys.add(outcome_key)
             ledger.append(
                 create_ledger_entry(
                     f"NV-{step:03d}",
@@ -306,7 +358,8 @@ def run_without_verifier(
             )
         except Exception as exc:
             blocked_signatures.add(signature)
-            blocked_outcome_keys.add(outcome_key)
+            if use_repair_memory:
+                blocked_outcome_keys.add(outcome_key)
             ledger.append(
                 create_ledger_entry(
                     f"NV-{step:03d}",
@@ -326,6 +379,8 @@ def run_single_agent_without_verifier(
     X_dirty: pd.DataFrame,
     y_dirty: pd.Series,
     planner_fn: Callable[[dict, pd.DataFrame], list[dict]] | None = None,
+    use_repair_memory: bool = True,
+    rank_candidates: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     """Apply only the first proposed repair without verification.
 
@@ -335,7 +390,12 @@ def run_single_agent_without_verifier(
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
     planner_fn = planner_fn or deterministic_repair_planner
-    candidates = planner_fn(profile_with_repair_memory(profile_dataset(X_current), [], set()), X_current)
+    candidates = planner_fn(
+        maybe_profile_with_memory(profile_dataset(X_current), [], set(), use_repair_memory),
+        X_current,
+    )
+    if rank_candidates:
+        candidates = rank_repair_candidates(candidates, X_current, y_current)
     if not candidates:
         return X_current, y_current, []
 
