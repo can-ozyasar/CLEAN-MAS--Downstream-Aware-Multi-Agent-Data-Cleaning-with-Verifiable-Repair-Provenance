@@ -519,6 +519,7 @@ def main() -> None:
     parser.add_argument("--llm-4bit", action="store_true")
     parser.add_argument("--llm-device", choices=["auto", "cuda", "cpu"], default="auto")
     parser.add_argument("--llm-trust-remote-code", action="store_true")
+    parser.add_argument("--llm-disable-cache", action="store_true")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -536,6 +537,7 @@ def main() -> None:
             use_4bit=args.llm_4bit,
             device=args.llm_device,
             trust_remote_code=args.llm_trust_remote_code,
+            use_cache=not args.llm_disable_cache,
             fallback_to_deterministic=True,
         )
         save_json(
@@ -546,6 +548,7 @@ def main() -> None:
                 "requested_device": args.llm_device,
                 "resolved_device": getattr(llm_planner, "resolved_device", "unknown"),
                 "trust_remote_code": args.llm_trust_remote_code,
+                "use_cache": not args.llm_disable_cache,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
             },
@@ -576,6 +579,7 @@ def main() -> None:
                 "requested_device": args.llm_device,
                 "resolved_device": getattr(llm_planner, "resolved_device", "unknown"),
                 "trust_remote_code": args.llm_trust_remote_code,
+                "use_cache": not args.llm_disable_cache,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
                 "total_calls": getattr(llm_planner, "calls", 0),

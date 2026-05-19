@@ -219,7 +219,60 @@ def parse_json_safely(text: str) -> dict:
             raise ValueError("No JSON object found")
         return json.loads(text[start:end])
     except Exception as exc:
+        salvaged = _salvage_repair_candidates(text)
+        if salvaged:
+            return {"repair_candidates": salvaged, "parse_warning": str(exc)}
         return {"parse_error": str(exc), "raw": text}
+
+
+def _salvage_repair_candidates(text: str) -> list[dict]:
+    """Recover complete candidate objects from a truncated LLM JSON array."""
+    marker = '"repair_candidates"'
+    marker_pos = text.find(marker)
+    if marker_pos < 0:
+        return []
+    array_start = text.find("[", marker_pos)
+    if array_start < 0:
+        return []
+
+    candidates: list[dict] = []
+    depth = 0
+    obj_start: int | None = None
+    in_string = False
+    escape = False
+    for idx in range(array_start + 1, len(text)):
+        char = text[idx]
+        if escape:
+            escape = False
+            continue
+        if char == "\\" and in_string:
+            escape = True
+            continue
+        if char == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if char == "{":
+            if depth == 0:
+                obj_start = idx
+            depth += 1
+        elif char == "}":
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and obj_start is not None:
+                    chunk = text[obj_start : idx + 1]
+                    try:
+                        obj = json.loads(chunk)
+                    except Exception:
+                        obj_start = None
+                        continue
+                    if isinstance(obj, dict):
+                        candidates.append(obj)
+                    obj_start = None
+        elif char == "]" and depth == 0:
+            break
+    return candidates
 
 
 def llm_repair_planner(

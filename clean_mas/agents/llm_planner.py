@@ -31,6 +31,7 @@ class HuggingFaceLLMPlanner:
         use_4bit: bool = False,
         device: str = "auto",
         trust_remote_code: bool = False,
+        use_cache: bool = True,
         fallback_to_deterministic: bool = True,
     ) -> None:
         self.model_name = model_name
@@ -39,6 +40,7 @@ class HuggingFaceLLMPlanner:
         self.requested_device = device
         self.resolved_device = "unknown"
         self.trust_remote_code = trust_remote_code
+        self.use_cache = use_cache
         self.fallback_to_deterministic = fallback_to_deterministic
         self.calls = 0
         self.failures = 0
@@ -119,7 +121,7 @@ class HuggingFaceLLMPlanner:
             if self.resolved_device == "cpu":
                 self.model.to("cpu")
             if hasattr(self.model, "config"):
-                self.model.config.use_cache = False
+                self.model.config.use_cache = self.use_cache
             self.model.eval()
             self.load_failed = False
         except Exception as exc:
@@ -161,7 +163,7 @@ class HuggingFaceLLMPlanner:
                 **inputs,
                 max_new_tokens=self.max_new_tokens,
                 do_sample=False,
-                use_cache=False,
+                use_cache=self.use_cache,
                 pad_token_id=self.tokenizer.eos_token_id,
             )
         generated = outputs[0][inputs.input_ids.shape[-1] :]
