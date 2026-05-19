@@ -539,6 +539,7 @@ def main() -> None:
             trust_remote_code=args.llm_trust_remote_code,
             use_cache=not args.llm_disable_cache,
             fallback_to_deterministic=True,
+            fallback_on_empty_candidates=False,
         )
         save_json(
             {

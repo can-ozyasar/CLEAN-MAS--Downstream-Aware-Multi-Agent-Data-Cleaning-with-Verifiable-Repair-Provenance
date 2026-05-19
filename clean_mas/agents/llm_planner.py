@@ -33,6 +33,7 @@ class HuggingFaceLLMPlanner:
         trust_remote_code: bool = False,
         use_cache: bool = True,
         fallback_to_deterministic: bool = True,
+        fallback_on_empty_candidates: bool = False,
     ) -> None:
         self.model_name = model_name
         self.max_new_tokens = max_new_tokens
@@ -42,6 +43,7 @@ class HuggingFaceLLMPlanner:
         self.trust_remote_code = trust_remote_code
         self.use_cache = use_cache
         self.fallback_to_deterministic = fallback_to_deterministic
+        self.fallback_on_empty_candidates = fallback_on_empty_candidates
         self.calls = 0
         self.failures = 0
         self.last_raw_output = ""
@@ -194,11 +196,13 @@ class HuggingFaceLLMPlanner:
                 raise ValueError("repair_candidates is not a list")
             sanitized = sanitize_repair_candidates(candidates, X)
             if sanitized:
+                dropped = max(0, len(candidates) - len(sanitized))
                 self._record_event(
                     "llm_success",
                     raw_output=raw,
                     parsed_count=len(candidates),
                     sanitized_count=len(sanitized),
+                    error=f"dropped_by_sanitizer={dropped}" if dropped else "",
                 )
                 return sanitized
             self._record_event(
@@ -208,6 +212,8 @@ class HuggingFaceLLMPlanner:
                 parsed_count=len(candidates),
                 sanitized_count=0,
             )
+            if not self.fallback_on_empty_candidates:
+                return []
             raise ValueError("LLM produced no executable candidates")
         except Exception as exc:
             self.last_error = str(exc)

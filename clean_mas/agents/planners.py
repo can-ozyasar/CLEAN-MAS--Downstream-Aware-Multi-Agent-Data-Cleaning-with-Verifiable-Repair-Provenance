@@ -98,6 +98,7 @@ def sanitize_repair_candidates(
     """
     sanitized: list[dict] = []
     feature_cols = set(feature_columns(X))
+    seen_operations: set[tuple[str, str | None]] = set()
     for raw in candidates:
         if not isinstance(raw, dict):
             continue
@@ -116,6 +117,8 @@ def sanitize_repair_candidates(
             column = None
 
         if operation == "impute_missing":
+            if int(X[column].isna().sum()) == 0:
+                continue
             dtype = str(X[column].dtype)
             default_strategy = "median" if any(x in dtype for x in ["int", "float"]) else "most_frequent"
             strategy = params.get("strategy", default_strategy)
@@ -124,6 +127,8 @@ def sanitize_repair_candidates(
             params = {"strategy": strategy}
 
         if operation == "standardize_category":
+            if not (X[column].dtype == object or str(X[column].dtype) in {"category", "bool"}):
+                continue
             mapping = params.get("mapping")
             if not isinstance(mapping, dict) or not mapping:
                 mapping = suggest_case_normalization_mapping(X, column)
@@ -132,17 +137,36 @@ def sanitize_repair_candidates(
             params = {"mapping": mapping}
 
         if operation == "cap_outliers":
+            if not pd.api.types.is_numeric_dtype(X[column]):
+                continue
             try:
                 factor = float(params.get("factor", 3.0))
             except Exception:
                 factor = 3.0
+            q1 = X[column].quantile(0.25)
+            q3 = X[column].quantile(0.75)
+            iqr = q3 - q1
+            if not pd.notna(iqr) or iqr <= 0:
+                continue
+            lower = q1 - factor * iqr
+            upper = q3 + factor * iqr
+            outlier_count = int(((X[column] < lower) | (X[column] > upper)).sum())
+            if outlier_count == 0:
+                continue
             params = {"factor": factor}
 
         if operation == "flag_label_noise":
             indices = params.get("suspicious_indices", [])
             if not isinstance(indices, list):
                 indices = []
+            if not indices:
+                continue
             params = {"suspicious_indices": indices}
+
+        op_key = (operation, column)
+        if op_key in seen_operations:
+            continue
+        seen_operations.add(op_key)
 
         sanitized.append(
             {
@@ -178,6 +202,7 @@ def build_repair_planner_prompt(profile_report: dict, allowed_operations: list[s
         "n_columns": profile_report["n_columns"],
         "columns": profile_report["columns"],
     }
+    repair_memory = profile_report.get("repair_memory", {})
     return f"""
 You are a strict JSON-producing data cleaning repair planner.
 
@@ -204,7 +229,20 @@ Use only these exact operation names:
 - remove_duplicates: column must be null; parameters must be {{}}
 - flag_label_noise: parameters must be {{"suspicious_indices": []}}
 
+Hard constraints:
+- Do not propose impute_missing for a column whose missing_rate is 0.
+- Do not propose standardize_category unless there are real inconsistent category variants.
+- Do not propose the same operation for the same column more than once.
+- Prefer diverse candidates: at most one impute_missing, then consider cap_outliers, standardize_category, remove_duplicates, or flag_label_noise when supported by the profile.
+- Do not invent row indices for flag_label_noise.
+- Respect Repair Memory. Do not repeat operation/column pairs listed as accepted, rejected, no_op, errors, or blocked_operation_columns.
+- If a prior candidate was no_op, choose a different operation and a different column.
+- If a prior candidate was rejected because validation macro-F1 decreased, do not propose that operation/column pair again.
+
 Do not invent operation names. Do not include Markdown. Do not include explanations outside JSON.
+
+Repair Memory:
+{json.dumps(repair_memory, default=str)[:6000]}
 
 Dataset profile:
 {json.dumps(compact_profile, default=str)[:12000]}

@@ -102,6 +102,8 @@ def op_standardize_category(
         raise ValueError(f"standardize_category cannot target metadata column: {column}")
     X_new = X.copy()
     before = X_new[column].copy()
+    if not pd.api.types.is_numeric_dtype(before):
+        mapping = {key: str(value) for key, value in mapping.items()}
     X_new[column] = X_new[column].replace(mapping)
     changed = before.ne(X_new[column]) & ~(before.isna() & X_new[column].isna())
     cell_edits = int(changed.sum())

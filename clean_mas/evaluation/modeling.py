@@ -79,7 +79,15 @@ def evaluate_model(
     model_type: str = "logreg",
     return_model: bool = False,
 ) -> dict:
-    model = build_model_pipeline(X_train, model_type=model_type)
+    schema_frame = pd.concat(
+        [
+            X_train[feature_columns(X_train)].reset_index(drop=True),
+            X_eval[feature_columns(X_eval)].reset_index(drop=True),
+        ],
+        axis=0,
+        ignore_index=True,
+    )
+    model = build_model_pipeline(schema_frame, model_type=model_type)
     model.fit(X_train, y_train)
     preds = model.predict(X_eval)
 
