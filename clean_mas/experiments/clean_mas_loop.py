@@ -9,6 +9,7 @@ import pandas as pd
 
 from clean_mas.agents.planners import deterministic_repair_planner, harmful_repair_candidate
 from clean_mas.agents.profiling import profile_dataset
+from clean_mas.agents.quality import inspect_data_quality
 from clean_mas.agents.ranking import rank_repair_candidates
 from clean_mas.operations.library import execute_repair_candidate
 from clean_mas.verification.ledger import create_ledger_entry
@@ -96,6 +97,30 @@ def maybe_profile_with_memory(
     return profile_with_repair_memory(profile, ledger, blocked_outcome_keys)
 
 
+def maybe_profile_with_quality_inspection(
+    profile: dict,
+    X: pd.DataFrame,
+    use_quality_inspector: bool,
+) -> dict:
+    if not use_quality_inspector:
+        return profile
+    enriched = dict(profile)
+    enriched["quality_inspection"] = inspect_data_quality(X)
+    return enriched
+
+
+def build_planner_profile(
+    X: pd.DataFrame,
+    ledger: list[dict],
+    blocked_outcome_keys: set[str],
+    use_repair_memory: bool,
+    use_quality_inspector: bool,
+) -> dict:
+    profile = profile_dataset(X)
+    profile = maybe_profile_with_quality_inspection(profile, X, use_quality_inspector)
+    return maybe_profile_with_memory(profile, ledger, blocked_outcome_keys, use_repair_memory)
+
+
 def is_no_op_operation(operation_info: dict | None) -> bool:
     if not operation_info:
         return False
@@ -120,6 +145,7 @@ def run_clean_mas(
     use_downstream_objective: bool = True,
     use_repair_memory: bool = True,
     rank_candidates: bool = False,
+    use_quality_inspector: bool = True,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -177,11 +203,12 @@ def run_clean_mas(
             )
 
     for step in range(max_repairs):
-        profile = maybe_profile_with_memory(
-            profile_dataset(X_current),
+        profile = build_planner_profile(
+            X_current,
             ledger,
             blocked_outcome_keys,
             use_repair_memory,
+            use_quality_inspector,
         )
         candidates = planner_fn(profile, X_current)
         if rank_candidates:
@@ -283,6 +310,7 @@ def run_without_verifier(
     planner_fn: Callable[[dict, pd.DataFrame], list[dict]] | None = None,
     use_repair_memory: bool = True,
     rank_candidates: bool = False,
+    use_quality_inspector: bool = True,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -292,11 +320,12 @@ def run_without_verifier(
     blocked_outcome_keys: set[str] = set()
 
     for step in range(max_repairs):
-        profile = maybe_profile_with_memory(
-            profile_dataset(X_current),
+        profile = build_planner_profile(
+            X_current,
             ledger,
             blocked_outcome_keys,
             use_repair_memory,
+            use_quality_inspector,
         )
         candidates = planner_fn(profile, X_current)
         if rank_candidates:
@@ -381,6 +410,7 @@ def run_single_agent_without_verifier(
     planner_fn: Callable[[dict, pd.DataFrame], list[dict]] | None = None,
     use_repair_memory: bool = True,
     rank_candidates: bool = False,
+    use_quality_inspector: bool = True,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     """Apply only the first proposed repair without verification.
 
@@ -391,7 +421,7 @@ def run_single_agent_without_verifier(
     y_current = y_dirty.reset_index(drop=True).copy()
     planner_fn = planner_fn or deterministic_repair_planner
     candidates = planner_fn(
-        maybe_profile_with_memory(profile_dataset(X_current), [], set(), use_repair_memory),
+        build_planner_profile(X_current, [], set(), use_repair_memory, use_quality_inspector),
         X_current,
     )
     if rank_candidates:

@@ -7,6 +7,7 @@ import warnings
 import pandas as pd
 
 from clean_mas.agents.planners import (
+    build_constraint_suggestion_prompt,
     build_repair_planner_prompt,
     deterministic_repair_planner,
     parse_json_safely,
@@ -260,4 +261,60 @@ class HuggingFaceLLMPlanner:
                 self._record_event("fallback_error", error=str(exc), raw_output=self.last_raw_output)
             if self.fallback_to_deterministic:
                 return deterministic_repair_planner(profile, X)
+            return []
+
+    def suggest_constraints(self, profile: dict) -> list[dict]:
+        """Ask the LLM for constraint suggestions without applying repairs."""
+        if self.model is None or self.tokenizer is None:
+            self.calls += 1
+            self.failures += 1
+            self._record_event(
+                "constraint_suggestion_model_not_loaded",
+                error=self.last_error or "LLM model is not loaded",
+            )
+            return []
+
+        prompt = build_constraint_suggestion_prompt(profile)
+        try:
+            self.calls += 1
+            raw = self.generate(prompt, do_sample=False)
+            self.last_raw_output = raw
+            parsed = parse_json_safely(raw)
+            suggestions = parsed.get("constraint_suggestions", [])
+            if not isinstance(suggestions, list):
+                raise ValueError("constraint_suggestions is not a list")
+            clean_suggestions: list[dict] = []
+            for item in suggestions:
+                if not isinstance(item, dict):
+                    continue
+                confidence = item.get("confidence", 0.0)
+                try:
+                    confidence = max(0.0, min(1.0, float(confidence)))
+                except Exception:
+                    confidence = 0.0
+                clean_suggestions.append(
+                    {
+                        "constraint_type": item.get("constraint_type"),
+                        "column": item.get("column"),
+                        "description": str(item.get("description", ""))[:500],
+                        "evidence": str(item.get("evidence", ""))[:500],
+                        "confidence": confidence,
+                        "risk": item.get("risk", "medium"),
+                    }
+                )
+            self._record_event(
+                "constraint_suggestion_success",
+                raw_output=raw,
+                parsed_count=len(suggestions),
+                sanitized_count=len(clean_suggestions),
+            )
+            return clean_suggestions
+        except Exception as exc:
+            self.last_error = str(exc)
+            self.failures += 1
+            self._record_event(
+                "constraint_suggestion_error",
+                error=str(exc),
+                raw_output=self.last_raw_output,
+            )
             return []

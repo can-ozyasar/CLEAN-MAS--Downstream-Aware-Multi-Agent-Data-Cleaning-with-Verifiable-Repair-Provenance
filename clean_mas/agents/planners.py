@@ -206,6 +206,7 @@ def build_repair_planner_prompt(profile_report: dict, allowed_operations: list[s
         "columns": profile_report["columns"],
     }
     repair_memory = profile_report.get("repair_memory", {})
+    quality_inspection = profile_report.get("quality_inspection", {})
     return f"""
 You are a strict JSON-producing data cleaning repair planner.
 
@@ -235,6 +236,8 @@ Use only these exact operation names:
 Hard constraints:
 - Do not propose impute_missing for a column whose missing_rate is 0.
 - Do not propose standardize_category unless there are real inconsistent category variants.
+- Use quality_inspection.top_issues as the primary evidence for candidate selection.
+- Prefer repairs that address explicit missing_values, numeric_outliers, category_variants, or duplicate_rows issues.
 - Do not propose the same operation for the same column more than once.
 - Prefer diverse candidates: at most one impute_missing, then consider cap_outliers, standardize_category, remove_duplicates, or flag_label_noise when supported by the profile.
 - Do not invent row indices for flag_label_noise.
@@ -247,8 +250,47 @@ Do not invent operation names. Do not include Markdown. Do not include explanati
 Repair Memory:
 {json.dumps(repair_memory, default=str)[:6000]}
 
+Quality Inspection:
+{json.dumps(quality_inspection, default=str)[:8000]}
+
 Dataset profile:
 {json.dumps(compact_profile, default=str)[:12000]}
+""".strip()
+
+
+def build_constraint_suggestion_prompt(profile_report: dict) -> str:
+    compact_profile = {
+        "n_rows": profile_report["n_rows"],
+        "n_columns": profile_report["n_columns"],
+        "columns": profile_report["columns"],
+        "quality_inspection": profile_report.get("quality_inspection", {}),
+    }
+    return f"""
+You are a strict JSON-producing data quality constraint suggester.
+
+Return ONLY valid JSON with this schema:
+{{
+  "constraint_suggestions": [
+    {{
+      "constraint_type": "range|categorical_domain|missingness|duplicate|semantic",
+      "column": "column name or null",
+      "description": "short, testable constraint",
+      "evidence": "short evidence from the profile",
+      "confidence": 0.0,
+      "risk": "low|medium|high"
+    }}
+  ]
+}}
+
+Rules:
+- Suggest constraints only when supported by the profile or quality_inspection.
+- Do not invent domain knowledge that is absent from the data profile.
+- These are suggestions only; they must not repair data directly.
+- Prefer low-risk, testable constraints such as non-nullness, observed category variants, numeric range checks, and duplicate-row checks.
+- Do not include Markdown or explanations outside JSON.
+
+Dataset profile:
+{json.dumps(compact_profile, default=str)[:14000]}
 """.strip()
 
 

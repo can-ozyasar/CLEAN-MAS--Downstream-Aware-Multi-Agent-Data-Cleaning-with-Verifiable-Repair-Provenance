@@ -21,6 +21,9 @@ from clean_mas.data.adult import load_adult
 from clean_mas.data.credit_g import load_credit_g
 from clean_mas.data.openml_generic import load_openml_classification
 from clean_mas.data.splits import make_train_validation_test_split
+from clean_mas.agents.profiling import profile_dataset
+from clean_mas.agents.quality import inspect_data_quality
+from clean_mas.evaluation.fairness import evaluate_subgroup_performance
 from clean_mas.evaluation.modeling import evaluate_model
 from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics
 from clean_mas.agents.llm_planner import HuggingFaceLLMPlanner
@@ -43,6 +46,7 @@ class DatasetSpec:
     loader: Callable[[], tuple[pd.DataFrame, pd.Series]]
     corruptor: Callable[[pd.DataFrame, pd.Series, int], tuple[pd.DataFrame, pd.Series, list[dict]]]
     constraint_fn: Callable[[pd.DataFrame], dict[str, int]]
+    sensitive_columns: tuple[str, ...] = ()
 
 
 def standard_cleaning(X: pd.DataFrame, y: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
@@ -132,6 +136,34 @@ def planner_call_delta(planner: object | None, before_calls: int, before_failure
     )
 
 
+def record_fairness_audit(
+    fairness_rows: list[dict] | None,
+    spec: DatasetSpec,
+    seed: int,
+    method: str,
+    X_train: pd.DataFrame,
+    y_train: pd.Series,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+    model_type: str,
+) -> None:
+    if fairness_rows is None or not spec.sensitive_columns:
+        return
+    fairness_rows.extend(
+        evaluate_subgroup_performance(
+            X_train,
+            y_train,
+            X_test,
+            y_test,
+            sensitive_columns=spec.sensitive_columns,
+            dataset=spec.name,
+            method=method,
+            seed=seed,
+            model_type=model_type,
+        )
+    )
+
+
 def run_dataset_seed(
     spec: DatasetSpec,
     seed: int,
@@ -142,6 +174,8 @@ def run_dataset_seed(
     include_deterministic_methods: bool = True,
     rank_llm_candidates: bool = True,
     include_memory_ablation: bool = False,
+    fairness_rows: list[dict] | None = None,
+    include_constraint_suggestions: bool = False,
 ) -> list[dict]:
     set_seed(seed)
     X, y = spec.loader()
@@ -153,16 +187,33 @@ def run_dataset_seed(
     X_dirty, y_dirty, corruption_log = spec.corruptor(X_train, y_train, seed)
     prefix = f"{spec.name}_seed_{seed}"
     save_json(corruption_log, output_dir / "raw" / f"{prefix}_corruption_log.json")
+    quality_report = inspect_data_quality(X_dirty)
+    save_json(quality_report, output_dir / "raw" / f"{prefix}_quality_inspection.json")
+
+    if include_constraint_suggestions and llm_planner is not None:
+        suggestion_profile = profile_dataset(X_dirty)
+        suggestion_profile["quality_inspection"] = quality_report
+        suggestions = llm_planner.suggest_constraints(suggestion_profile)
+        save_json(
+            suggestions,
+            output_dir / "raw" / f"{prefix}_llm_constraint_suggestions.json",
+        )
 
     rows: list[dict] = []
 
     start = time.time()
     clean_reference = evaluate_model(X_train, y_train, X_test, y_test, model_type=model_type)
     add_result(rows, spec.name, "Clean Train Reference", seed, clean_reference, time.time() - start)
+    record_fairness_audit(
+        fairness_rows, spec, seed, "Clean Train Reference", X_train, y_train, X_test, y_test, model_type
+    )
 
     start = time.time()
     no_clean = evaluate_model(X_dirty, y_dirty, X_test, y_test, model_type=model_type)
     add_result(rows, spec.name, "No Cleaning Dirty", seed, no_clean, time.time() - start)
+    record_fairness_audit(
+        fairness_rows, spec, seed, "No Cleaning Dirty", X_dirty, y_dirty, X_test, y_test, model_type
+    )
 
     start = time.time()
     X_std, y_std = standard_cleaning(X_dirty, y_dirty)
@@ -176,6 +227,9 @@ def run_dataset_seed(
         standard,
         time.time() - start,
         repair_metrics=standard_repair,
+    )
+    record_fairness_audit(
+        fairness_rows, spec, seed, "Standard Cleaning", X_std, y_std, X_test, y_test, model_type
     )
 
     if include_deterministic_methods:
@@ -194,6 +248,17 @@ def run_dataset_seed(
             ledger_single,
             single_repair,
         )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "Single Agent without Verifier",
+            X_single,
+            y_single,
+            X_test,
+            y_test,
+            model_type,
+        )
 
         start = time.time()
         X_nover, y_nover, ledger_nover = run_without_verifier(X_dirty, y_dirty, max_repairs=max_repairs)
@@ -209,6 +274,17 @@ def run_dataset_seed(
             time.time() - start,
             ledger_nover,
             nover_repair,
+        )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "Multi-agent without Verifier",
+            X_nover,
+            y_nover,
+            X_test,
+            y_test,
+            model_type,
         )
 
         start = time.time()
@@ -234,6 +310,17 @@ def run_dataset_seed(
             time.time() - start,
             ledger_det,
             det_repair,
+        )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "Deterministic Planner + Verifier",
+            X_det,
+            y_det,
+            X_test,
+            y_test,
+            model_type,
         )
 
         start = time.time()
@@ -261,6 +348,17 @@ def run_dataset_seed(
             ledger_no_down,
             no_down_repair,
         )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "CLEAN-MAS without Downstream Objective",
+            X_no_down,
+            y_no_down,
+            X_test,
+            y_test,
+            model_type,
+        )
 
         start = time.time()
         X_cm, y_cm, ledger_cm = run_clean_mas(
@@ -285,6 +383,17 @@ def run_dataset_seed(
             time.time() - start,
             ledger_cm,
             cm_repair,
+        )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "CLEAN-MAS Full",
+            X_cm,
+            y_cm,
+            X_test,
+            y_test,
+            model_type,
         )
 
     if llm_planner is not None:
@@ -314,6 +423,17 @@ def run_dataset_seed(
             llm_calls=calls,
             llm_failures=failures,
         )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "LLM Single Agent without Verifier",
+            X_llm_single,
+            y_llm_single,
+            X_test,
+            y_test,
+            model_type,
+        )
 
         start = time.time()
         before_calls = int(getattr(llm_planner, "calls", 0))
@@ -341,6 +461,17 @@ def run_dataset_seed(
             llm_nover_repair,
             llm_calls=calls,
             llm_failures=failures,
+        )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "LLM Multi-agent without Verifier",
+            X_llm_nover,
+            y_llm_nover,
+            X_test,
+            y_test,
+            model_type,
         )
 
         start = time.time()
@@ -374,6 +505,17 @@ def run_dataset_seed(
             llm_det_repair,
             llm_calls=calls,
             llm_failures=failures,
+        )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "LLM Planner + Verifier",
+            X_llm_det,
+            y_llm_det,
+            X_test,
+            y_test,
+            model_type,
         )
 
         start = time.time()
@@ -412,6 +554,17 @@ def run_dataset_seed(
             llm_calls=calls,
             llm_failures=failures,
         )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "LLM CLEAN-MAS without Downstream Objective",
+            X_llm_no_down,
+            y_llm_no_down,
+            X_test,
+            y_test,
+            model_type,
+        )
 
         start = time.time()
         before_calls = int(getattr(llm_planner, "calls", 0))
@@ -445,6 +598,17 @@ def run_dataset_seed(
             llm_calls=calls,
             llm_failures=failures,
         )
+        record_fairness_audit(
+            fairness_rows,
+            spec,
+            seed,
+            "LLM CLEAN-MAS Full",
+            X_llm_cm,
+            y_llm_cm,
+            X_test,
+            y_test,
+            model_type,
+        )
         if include_memory_ablation:
             start = time.time()
             before_calls = int(getattr(llm_planner, "calls", 0))
@@ -477,6 +641,17 @@ def run_dataset_seed(
                 llm_no_mem_repair,
                 llm_calls=calls,
                 llm_failures=failures,
+            )
+            record_fairness_audit(
+                fairness_rows,
+                spec,
+                seed,
+                "LLM CLEAN-MAS Full without Memory",
+                X_llm_no_mem,
+                y_llm_no_mem,
+                X_test,
+                y_test,
+                model_type,
             )
     return rows
 
@@ -515,6 +690,24 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def make_fairness_summary(fairness: pd.DataFrame) -> pd.DataFrame:
+    if fairness.empty:
+        return fairness
+    return (
+        fairness.groupby(["dataset", "method", "sensitive_column"])
+        .agg(
+            group_count=("group", "count"),
+            min_group_macro_f1=("macro_f1", "min"),
+            max_group_macro_f1=("macro_f1", "max"),
+            mean_group_macro_f1=("macro_f1", "mean"),
+            macro_f1_group_disparity=("macro_f1_group_disparity", "max"),
+            min_positive_prediction_rate=("positive_prediction_rate", "min"),
+            max_positive_prediction_rate=("positive_prediction_rate", "max"),
+        )
+        .reset_index()
+    )
+
+
 def build_dataset_specs(dataset_names: list[str]) -> list[DatasetSpec]:
     specs: list[DatasetSpec] = []
     for name in dataset_names:
@@ -525,6 +718,7 @@ def build_dataset_specs(dataset_names: list[str]) -> list[DatasetSpec]:
                     loader=load_adult,
                     corruptor=make_adult_dirty_train,
                     constraint_fn=adult_constraints,
+                    sensitive_columns=("sex", "race"),
                 )
             )
         elif name == "credit_g":
@@ -534,6 +728,7 @@ def build_dataset_specs(dataset_names: list[str]) -> list[DatasetSpec]:
                     loader=load_credit_g,
                     corruptor=make_generic_dirty_train,
                     constraint_fn=generic_numeric_constraints,
+                    sensitive_columns=("personal_status",),
                 )
             )
         elif name.startswith("openml:"):
@@ -569,6 +764,8 @@ def main() -> None:
     parser.add_argument("--llm-self-consistency-temperature", type=float, default=0.2)
     parser.add_argument("--disable-candidate-ranking", action="store_true")
     parser.add_argument("--include-memory-ablation", action="store_true")
+    parser.add_argument("--include-fairness-audit", action="store_true")
+    parser.add_argument("--include-constraint-suggestions", action="store_true")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -577,6 +774,7 @@ def main() -> None:
     ensure_dir(output_dir / "figures")
 
     all_rows: list[dict] = []
+    fairness_rows: list[dict] = []
     llm_planner = None
     if args.planner in {"llm", "both"}:
         print(f"Loading LLM planner: {args.llm_model}")
@@ -605,6 +803,8 @@ def main() -> None:
                 "self_consistency_temperature": args.llm_self_consistency_temperature,
                 "candidate_ranking": not args.disable_candidate_ranking,
                 "include_memory_ablation": args.include_memory_ablation,
+                "include_fairness_audit": args.include_fairness_audit,
+                "include_constraint_suggestions": args.include_constraint_suggestions,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
             },
@@ -625,6 +825,8 @@ def main() -> None:
                     include_deterministic_methods=args.planner in {"deterministic", "both"},
                     rank_llm_candidates=not args.disable_candidate_ranking,
                     include_memory_ablation=args.include_memory_ablation,
+                    fairness_rows=fairness_rows if args.include_fairness_audit else None,
+                    include_constraint_suggestions=args.include_constraint_suggestions,
                 )
             )
 
@@ -642,6 +844,8 @@ def main() -> None:
                 "self_consistency_temperature": args.llm_self_consistency_temperature,
                 "candidate_ranking": not args.disable_candidate_ranking,
                 "include_memory_ablation": args.include_memory_ablation,
+                "include_fairness_audit": args.include_fairness_audit,
+                "include_constraint_suggestions": args.include_constraint_suggestions,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
                 "total_calls": getattr(llm_planner, "calls", 0),
@@ -655,6 +859,10 @@ def main() -> None:
     save_table(results, output_dir / "tables" / "v2_results.csv")
     summary = make_summary(results)
     save_table(summary, output_dir / "tables" / "v2_summary.csv")
+    if args.include_fairness_audit:
+        fairness = pd.DataFrame(fairness_rows)
+        save_table(fairness, output_dir / "tables" / "fairness_audit.csv")
+        save_table(make_fairness_summary(fairness), output_dir / "tables" / "fairness_summary.csv")
     print(summary)
 
 
