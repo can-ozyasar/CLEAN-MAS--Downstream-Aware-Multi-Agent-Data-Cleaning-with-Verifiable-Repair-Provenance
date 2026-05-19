@@ -35,12 +35,19 @@ def _numeric_outlier_count(s: pd.Series, factor: float = 1.5) -> int:
     return int(((s < lower) | (s > upper)).sum())
 
 
+def _normalize_category_label(value: object) -> str:
+    text = str(value).strip().lower()
+    for old in ["_", "-", "/", "\\"]:
+        text = text.replace(old, " ")
+    return " ".join(text.split())
+
+
 def _category_variant_groups(s: pd.Series, max_groups: int = 10) -> list[dict]:
     if pd.api.types.is_numeric_dtype(s):
         return []
     groups: dict[str, set[str]] = {}
     for value in s.dropna().astype(str).unique().tolist():
-        canonical = " ".join(value.strip().lower().replace("_", " ").split())
+        canonical = _normalize_category_label(value)
         if not canonical:
             continue
         groups.setdefault(canonical, set()).add(value)

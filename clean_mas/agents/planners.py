@@ -11,11 +11,18 @@ from clean_mas.config import ALLOWED_OPERATIONS
 from clean_mas.utils.metadata import feature_columns
 
 
+def normalize_category_label(value: object) -> str:
+    text = str(value).strip().lower()
+    for old in ["_", "-", "/", "\\"]:
+        text = text.replace(old, " ")
+    return " ".join(text.split())
+
+
 def suggest_case_normalization_mapping(X: pd.DataFrame, column: str) -> dict[str, str]:
     values = X[column].dropna().astype(str).unique()
     groups: dict[str, list[str]] = {}
     for value in values:
-        groups.setdefault(value.lower().strip(), []).append(value)
+        groups.setdefault(normalize_category_label(value), []).append(value)
 
     mapping: dict[str, str] = {}
     for variants in groups.values():
@@ -26,6 +33,57 @@ def suggest_case_normalization_mapping(X: pd.DataFrame, column: str) -> dict[str
             if value != canonical:
                 mapping[value] = canonical
     return mapping
+
+
+def _observed_category_values(X: pd.DataFrame, column: str, max_values: int = 500) -> set[str]:
+    if column not in X.columns:
+        return set()
+    values = X[column].dropna().astype(str).unique().tolist()
+    return set(values[:max_values])
+
+
+def _looks_like_frequency_count(value: object) -> bool:
+    text = str(value).strip()
+    return text.isdigit()
+
+
+def clean_category_mapping(X: pd.DataFrame, column: str, mapping: dict) -> dict[str, str]:
+    """Keep only conservative category mappings.
+
+    LLMs sometimes confuse profile frequency counts with category values
+    (for example "Private" -> "20746"). A safe category repair should map an
+    observed category variant to another observed category, and should actually
+    change at least one value.
+    """
+    observed = _observed_category_values(X, column)
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_value in mapping.items():
+        key = str(raw_key)
+        value = str(raw_value)
+        if key == value:
+            continue
+        if key not in observed:
+            continue
+        if value not in observed:
+            continue
+        if _looks_like_frequency_count(value):
+            continue
+        if normalize_category_label(key) != normalize_category_label(value):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def compact_columns_for_prompt(profile_report: dict) -> dict:
+    """Remove frequency counts from column summaries before prompting the LLM."""
+    compact: dict = {}
+    for col, info in profile_report.get("columns", {}).items():
+        col_info = dict(info)
+        top_values = col_info.pop("top_values", None)
+        if isinstance(top_values, dict):
+            col_info["observed_categories"] = list(top_values.keys())[:12]
+        compact[col] = col_info
+    return compact
 
 
 def deterministic_repair_planner(profile: dict, X: pd.DataFrame | None = None) -> list[dict]:
@@ -134,6 +192,10 @@ def sanitize_repair_candidates(
             mapping = params.get("mapping")
             if not isinstance(mapping, dict) or not mapping:
                 mapping = suggest_case_normalization_mapping(X, column)
+            else:
+                mapping = clean_category_mapping(X, column, mapping)
+                if not mapping:
+                    mapping = suggest_case_normalization_mapping(X, column)
             if not mapping:
                 continue
             params = {"mapping": mapping}
@@ -203,7 +265,7 @@ def build_repair_planner_prompt(profile_report: dict, allowed_operations: list[s
     compact_profile = {
         "n_rows": profile_report["n_rows"],
         "n_columns": profile_report["n_columns"],
-        "columns": profile_report["columns"],
+        "columns": compact_columns_for_prompt(profile_report),
     }
     repair_memory = profile_report.get("repair_memory", {})
     quality_inspection = profile_report.get("quality_inspection", {})
@@ -236,6 +298,9 @@ Use only these exact operation names:
 Hard constraints:
 - Do not propose impute_missing for a column whose missing_rate is 0.
 - Do not propose standardize_category unless there are real inconsistent category variants.
+- For standardize_category, mapping keys and mapping values must both be observed category strings from the same column.
+- Never use frequency counts, row counts, missing counts, or quality scores as mapping values.
+- If unsure about a category mapping, return {{"mapping": {{}}}} and let the sanitizer derive a conservative mapping.
 - Use quality_inspection.top_issues as the primary evidence for candidate selection.
 - Prefer repairs that address explicit missing_values, numeric_outliers, category_variants, or duplicate_rows issues.
 - Do not propose the same operation for the same column more than once.
@@ -262,7 +327,7 @@ def build_constraint_suggestion_prompt(profile_report: dict) -> str:
     compact_profile = {
         "n_rows": profile_report["n_rows"],
         "n_columns": profile_report["n_columns"],
-        "columns": profile_report["columns"],
+        "columns": compact_columns_for_prompt(profile_report),
         "quality_inspection": profile_report.get("quality_inspection", {}),
     }
     return f"""
@@ -308,9 +373,22 @@ def parse_json_safely(text: str) -> dict:
         return {"parse_error": str(exc), "raw": text}
 
 
-def _salvage_repair_candidates(text: str) -> list[dict]:
-    """Recover complete candidate objects from a truncated LLM JSON array."""
-    marker = '"repair_candidates"'
+def parse_constraint_suggestions_safely(text: str) -> dict:
+    try:
+        start = text.find("{")
+        end = text.rfind("}") + 1
+        if start < 0 or end <= start:
+            raise ValueError("No JSON object found")
+        return json.loads(text[start:end])
+    except Exception as exc:
+        salvaged = _salvage_named_array(text, "constraint_suggestions")
+        if salvaged:
+            return {"constraint_suggestions": salvaged, "parse_warning": str(exc)}
+        return {"parse_error": str(exc), "raw": text}
+
+
+def _salvage_named_array(text: str, array_name: str) -> list[dict]:
+    marker = f'"{array_name}"'
     marker_pos = text.find(marker)
     if marker_pos < 0:
         return []
@@ -318,7 +396,7 @@ def _salvage_repair_candidates(text: str) -> list[dict]:
     if array_start < 0:
         return []
 
-    candidates: list[dict] = []
+    items: list[dict] = []
     depth = 0
     obj_start: int | None = None
     in_string = False
@@ -351,11 +429,16 @@ def _salvage_repair_candidates(text: str) -> list[dict]:
                         obj_start = None
                         continue
                     if isinstance(obj, dict):
-                        candidates.append(obj)
+                        items.append(obj)
                     obj_start = None
         elif char == "]" and depth == 0:
             break
-    return candidates
+    return items
+
+
+def _salvage_repair_candidates(text: str) -> list[dict]:
+    """Recover complete candidate objects from a truncated LLM JSON array."""
+    return _salvage_named_array(text, "repair_candidates")
 
 
 def llm_repair_planner(

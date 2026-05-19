@@ -10,6 +10,7 @@ from clean_mas.agents.planners import (
     build_constraint_suggestion_prompt,
     build_repair_planner_prompt,
     deterministic_repair_planner,
+    parse_constraint_suggestions_safely,
     parse_json_safely,
     sanitize_repair_candidates,
 )
@@ -279,7 +280,7 @@ class HuggingFaceLLMPlanner:
             self.calls += 1
             raw = self.generate(prompt, do_sample=False)
             self.last_raw_output = raw
-            parsed = parse_json_safely(raw)
+            parsed = parse_constraint_suggestions_safely(raw)
             suggestions = parsed.get("constraint_suggestions", [])
             if not isinstance(suggestions, list):
                 raise ValueError("constraint_suggestions is not a list")
