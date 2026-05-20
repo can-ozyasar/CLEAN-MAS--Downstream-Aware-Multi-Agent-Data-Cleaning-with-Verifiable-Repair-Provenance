@@ -57,24 +57,37 @@ def accept_repair(
     reasons: list[str] = []
     warnings: list[str] = []
     op_info = verification.get("operation_info", {})
+    delta_macro_f1 = float(verification.get("delta_macro_f1", 0.0))
+    weighted_edit_cost = float(op_info.get("weighted_edit_cost", 0.0))
+    row_drop_rate = float(op_info.get("row_drop_rate", 0.0))
+    rows_dropped = int(op_info.get("rows_dropped", 0))
 
     if reject_intentionally_harmful and op_info.get("intentionally_harmful"):
         reasons.append("intentionally_harmful_candidate")
 
-    if use_downstream_objective and verification["delta_macro_f1"] < min_macro_f1_delta:
+    if use_downstream_objective and delta_macro_f1 < min_macro_f1_delta:
         reasons.append("validation_macro_f1_decreased_too_much")
 
     if verification["constraint_violations_after"] > verification["constraint_violations_before"]:
         reasons.append("constraint_violations_increased")
 
-    if op_info.get("weighted_edit_cost", 0.0) > max_weighted_edit_cost:
+    if weighted_edit_cost > max_weighted_edit_cost:
         reasons.append("weighted_edit_cost_too_high")
 
-    if op_info.get("row_drop_rate", 0.0) > max_row_drop_rate:
+    if row_drop_rate > max_row_drop_rate:
         reasons.append("row_drop_rate_too_high")
+
+    if use_downstream_objective and rows_dropped > 0:
+        if weighted_edit_cost >= 0.10 and delta_macro_f1 < 0.015:
+            reasons.append("row_drop_validation_gain_too_small_for_high_cost")
+        elif row_drop_rate >= 0.02 and delta_macro_f1 < 0.01:
+            reasons.append("row_drop_validation_gain_too_small")
 
     if op_info.get("cell_edit_rate", 0.0) > 0.05:
         warnings.append("high_cell_edit_rate")
+
+    if rows_dropped > 0 and weighted_edit_cost >= 0.10:
+        warnings.append("high_row_drop_edit_cost")
 
     if reasons:
         return "reject", reasons, warnings

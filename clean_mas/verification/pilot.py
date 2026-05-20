@@ -64,18 +64,18 @@ def pilot_verifier_evaluate(
     y_before_reset = y_before.reset_index(drop=True)
     y_after_reset = y_after.reset_index(drop=True)
     if len(y_after_reset) != len(y_before_reset):
-        comparable_rows = min(len(y_before_reset), len(y_after_reset))
-        y_for_sampling = y_before_reset.iloc[:comparable_rows].reset_index(drop=True)
+        before_idx = _sample_indices(y_before_reset, max_train_rows, random_state=101)
+        after_idx = _sample_indices(y_after_reset, max_train_rows, random_state=102)
     else:
-        y_for_sampling = y_before_reset
+        before_idx = _sample_indices(y_before_reset, max_train_rows, random_state=101)
+        after_idx = before_idx
 
-    train_idx = _sample_indices(y_for_sampling, max_train_rows, random_state=101)
     val_idx = _sample_indices(y_validation.reset_index(drop=True), max_validation_rows, random_state=202)
 
-    X_before_sample = X_before.reset_index(drop=True).iloc[train_idx].reset_index(drop=True)
-    y_before_sample = y_before_reset.iloc[train_idx].reset_index(drop=True)
-    X_after_sample = X_after.reset_index(drop=True).iloc[train_idx].reset_index(drop=True)
-    y_after_sample = y_after_reset.iloc[train_idx].reset_index(drop=True)
+    X_before_sample = X_before.reset_index(drop=True).iloc[before_idx].reset_index(drop=True)
+    y_before_sample = y_before_reset.iloc[before_idx].reset_index(drop=True)
+    X_after_sample = X_after.reset_index(drop=True).iloc[after_idx].reset_index(drop=True)
+    y_after_sample = y_after_reset.iloc[after_idx].reset_index(drop=True)
     X_val_sample = X_validation.reset_index(drop=True).iloc[val_idx].reset_index(drop=True)
     y_val_sample = y_validation.reset_index(drop=True).iloc[val_idx].reset_index(drop=True)
 
@@ -92,5 +92,6 @@ def pilot_verifier_evaluate(
     )
     verification["pilot_verification"] = True
     verification["pilot_train_rows"] = int(len(X_before_sample))
+    verification["pilot_after_train_rows"] = int(len(X_after_sample))
     verification["pilot_validation_rows"] = int(len(X_val_sample))
     return verification
