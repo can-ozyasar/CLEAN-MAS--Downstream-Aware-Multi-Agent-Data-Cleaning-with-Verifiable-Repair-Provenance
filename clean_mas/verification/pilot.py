@@ -61,13 +61,21 @@ def pilot_verifier_evaluate(
     max_train_rows: int = 5000,
     max_validation_rows: int = 2500,
 ) -> dict:
-    train_idx = _sample_indices(y_before.reset_index(drop=True), max_train_rows, random_state=101)
+    y_before_reset = y_before.reset_index(drop=True)
+    y_after_reset = y_after.reset_index(drop=True)
+    if len(y_after_reset) != len(y_before_reset):
+        comparable_rows = min(len(y_before_reset), len(y_after_reset))
+        y_for_sampling = y_before_reset.iloc[:comparable_rows].reset_index(drop=True)
+    else:
+        y_for_sampling = y_before_reset
+
+    train_idx = _sample_indices(y_for_sampling, max_train_rows, random_state=101)
     val_idx = _sample_indices(y_validation.reset_index(drop=True), max_validation_rows, random_state=202)
 
     X_before_sample = X_before.reset_index(drop=True).iloc[train_idx].reset_index(drop=True)
-    y_before_sample = y_before.reset_index(drop=True).iloc[train_idx].reset_index(drop=True)
+    y_before_sample = y_before_reset.iloc[train_idx].reset_index(drop=True)
     X_after_sample = X_after.reset_index(drop=True).iloc[train_idx].reset_index(drop=True)
-    y_after_sample = y_after.reset_index(drop=True).iloc[train_idx].reset_index(drop=True)
+    y_after_sample = y_after_reset.iloc[train_idx].reset_index(drop=True)
     X_val_sample = X_validation.reset_index(drop=True).iloc[val_idx].reset_index(drop=True)
     y_val_sample = y_validation.reset_index(drop=True).iloc[val_idx].reset_index(drop=True)
 
