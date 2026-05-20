@@ -13,6 +13,7 @@ from clean_mas.agents.quality import inspect_data_quality
 from clean_mas.agents.ranking import rank_repair_candidates
 from clean_mas.operations.library import execute_repair_candidate
 from clean_mas.verification.ledger import create_ledger_entry
+from clean_mas.verification.pilot import pilot_verifier_evaluate, requires_pilot_verification
 from clean_mas.verification.verifier import accept_repair, verifier_evaluate
 
 
@@ -75,9 +76,38 @@ def build_repair_memory(ledger: list[dict], blocked_outcome_keys: set[str] | Non
                 "delta_macro_f1": verification.get("delta_macro_f1"),
                 "cell_edits": operation_info.get("cell_edits"),
                 "rows_dropped": operation_info.get("rows_dropped"),
+                "weighted_edit_cost": operation_info.get("weighted_edit_cost"),
             }
         )
     return memory
+
+
+def build_operation_utility_from_ledger(
+    ledger: list[dict],
+    base_utility: dict | None = None,
+) -> dict:
+    utility = dict(base_utility or {})
+    for entry in ledger:
+        candidate = entry.get("candidate") or {}
+        operation = candidate.get("operation")
+        column = candidate.get("column")
+        if not operation:
+            continue
+        key = f"{operation}::{column}"
+        verification = entry.get("verification") or {}
+        delta = verification.get("delta_macro_f1")
+        if delta is None:
+            continue
+        try:
+            value = float(delta)
+        except Exception:
+            continue
+        if entry.get("decision") == "reject":
+            value -= 0.03
+        elif entry.get("decision") == "accept":
+            value += 0.01
+        utility[key] = max(-0.20, min(0.20, float(utility.get(key, 0.0)) + value))
+    return utility
 
 
 def profile_with_repair_memory(profile: dict, ledger: list[dict], blocked_outcome_keys: set[str]) -> dict:
@@ -115,10 +145,16 @@ def build_planner_profile(
     blocked_outcome_keys: set[str],
     use_repair_memory: bool,
     use_quality_inspector: bool,
+    operation_utility: dict | None = None,
 ) -> dict:
     profile = profile_dataset(X)
     profile = maybe_profile_with_quality_inspection(profile, X, use_quality_inspector)
-    return maybe_profile_with_memory(profile, ledger, blocked_outcome_keys, use_repair_memory)
+    profile = maybe_profile_with_memory(profile, ledger, blocked_outcome_keys, use_repair_memory)
+    if operation_utility:
+        enriched = dict(profile)
+        enriched["operation_utility"] = operation_utility
+        return enriched
+    return profile
 
 
 def is_no_op_operation(operation_info: dict | None) -> bool:
@@ -146,6 +182,8 @@ def run_clean_mas(
     use_repair_memory: bool = True,
     rank_candidates: bool = False,
     use_quality_inspector: bool = True,
+    operation_utility: dict | None = None,
+    use_pilot_verifier: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -203,12 +241,18 @@ def run_clean_mas(
             )
 
     for step in range(max_repairs):
+        current_operation_utility = (
+            build_operation_utility_from_ledger(ledger, operation_utility)
+            if operation_utility is not None
+            else None
+        )
         profile = build_planner_profile(
             X_current,
             ledger,
             blocked_outcome_keys,
             use_repair_memory,
             use_quality_inspector,
+            current_operation_utility,
         )
         candidates = planner_fn(profile, X_current)
         if rank_candidates:
@@ -218,6 +262,7 @@ def run_clean_mas(
                 y_current,
                 constraint_fn=constraint_fn,
                 blocked_outcome_keys=blocked_outcome_keys,
+                operation_utility=current_operation_utility,
             )
         if not candidates:
             break
@@ -239,6 +284,39 @@ def run_clean_mas(
                     y_current,
                     candidate,
                 )
+                if use_pilot_verifier and use_downstream_objective and requires_pilot_verification(candidate, op_info):
+                    pilot_verification = pilot_verifier_evaluate(
+                        X_current,
+                        y_current,
+                        X_candidate,
+                        y_candidate,
+                        X_validation,
+                        y_validation,
+                        constraint_fn,
+                        op_info,
+                        model_type=model_type,
+                    )
+                    pilot_decision, pilot_reasons, pilot_warnings = accept_repair(
+                        pilot_verification,
+                        min_macro_f1_delta=-0.001,
+                        use_downstream_objective=True,
+                    )
+                    if pilot_decision == "reject":
+                        blocked_signatures.add(signature)
+                        if use_repair_memory:
+                            blocked_outcome_keys.add(outcome_key)
+                        ledger.append(
+                            create_ledger_entry(
+                                repair_id,
+                                candidate,
+                                op_info,
+                                pilot_verification,
+                                "reject",
+                                ["pilot_verifier_rejected"] + pilot_reasons,
+                                pilot_warnings,
+                            )
+                        )
+                        continue
                 verification = verifier_evaluate(
                     X_current,
                     y_current,
@@ -311,6 +389,7 @@ def run_without_verifier(
     use_repair_memory: bool = True,
     rank_candidates: bool = False,
     use_quality_inspector: bool = True,
+    operation_utility: dict | None = None,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     X_current = X_dirty.reset_index(drop=True).copy()
     y_current = y_dirty.reset_index(drop=True).copy()
@@ -326,6 +405,7 @@ def run_without_verifier(
             blocked_outcome_keys,
             use_repair_memory,
             use_quality_inspector,
+            operation_utility,
         )
         candidates = planner_fn(profile, X_current)
         if rank_candidates:
@@ -335,6 +415,7 @@ def run_without_verifier(
                 y_current,
                 constraint_fn=None,
                 blocked_outcome_keys=blocked_outcome_keys,
+                operation_utility=operation_utility,
             )
         if not candidates:
             break
@@ -411,6 +492,7 @@ def run_single_agent_without_verifier(
     use_repair_memory: bool = True,
     rank_candidates: bool = False,
     use_quality_inspector: bool = True,
+    operation_utility: dict | None = None,
 ) -> tuple[pd.DataFrame, pd.Series, list[dict]]:
     """Apply only the first proposed repair without verification.
 
@@ -421,11 +503,11 @@ def run_single_agent_without_verifier(
     y_current = y_dirty.reset_index(drop=True).copy()
     planner_fn = planner_fn or deterministic_repair_planner
     candidates = planner_fn(
-        build_planner_profile(X_current, [], set(), use_repair_memory, use_quality_inspector),
+        build_planner_profile(X_current, [], set(), use_repair_memory, use_quality_inspector, operation_utility),
         X_current,
     )
     if rank_candidates:
-        candidates = rank_repair_candidates(candidates, X_current, y_current)
+        candidates = rank_repair_candidates(candidates, X_current, y_current, operation_utility=operation_utility)
     if not candidates:
         return X_current, y_current, []
 

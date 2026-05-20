@@ -269,6 +269,7 @@ def build_repair_planner_prompt(profile_report: dict, allowed_operations: list[s
     }
     repair_memory = profile_report.get("repair_memory", {})
     quality_inspection = profile_report.get("quality_inspection", {})
+    operation_utility = profile_report.get("operation_utility", {})
     return f"""
 You are a strict JSON-producing data cleaning repair planner.
 
@@ -309,6 +310,8 @@ Hard constraints:
 - Respect Repair Memory. Do not repeat operation/column pairs listed as accepted, rejected, no_op, errors, or blocked_operation_columns.
 - If a prior candidate was no_op, choose a different operation and a different column.
 - If a prior candidate was rejected because validation macro-F1 decreased, do not propose that operation/column pair again.
+- Use Operation Utility as a soft preference signal. Positive values mean this operation/column has been useful or promising; negative values mean it has been harmful or risky.
+- Operation Utility must not override hard constraints, observed data evidence, or Repair Memory.
 
 Do not invent operation names. Do not include Markdown. Do not include explanations outside JSON.
 
@@ -317,6 +320,9 @@ Repair Memory:
 
 Quality Inspection:
 {json.dumps(quality_inspection, default=str)[:8000]}
+
+Operation Utility:
+{json.dumps(operation_utility, default=str)[:4000]}
 
 Dataset profile:
 {json.dumps(compact_profile, default=str)[:12000]}

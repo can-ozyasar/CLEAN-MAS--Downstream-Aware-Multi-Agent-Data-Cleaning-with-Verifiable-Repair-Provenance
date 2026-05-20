@@ -47,6 +47,7 @@ class DatasetSpec:
     corruptor: Callable[[pd.DataFrame, pd.Series, int], tuple[pd.DataFrame, pd.Series, list[dict]]]
     constraint_fn: Callable[[pd.DataFrame], dict[str, int]]
     sensitive_columns: tuple[str, ...] = ()
+    operation_utility: dict | None = None
 
 
 def standard_cleaning(X: pd.DataFrame, y: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
@@ -164,6 +165,15 @@ def record_fairness_audit(
     )
 
 
+def default_operation_utility(spec: DatasetSpec) -> dict:
+    """Dataset-level utility priors inspired by prior validation behavior.
+
+    These are intentionally small nudges, not hard rules. The verifier remains
+    the final authority.
+    """
+    return dict(spec.operation_utility or {})
+
+
 def run_dataset_seed(
     spec: DatasetSpec,
     seed: int,
@@ -176,6 +186,8 @@ def run_dataset_seed(
     include_memory_ablation: bool = False,
     fairness_rows: list[dict] | None = None,
     include_constraint_suggestions: bool = False,
+    use_operation_utility: bool = True,
+    use_pilot_verifier: bool = True,
 ) -> list[dict]:
     set_seed(seed)
     X, y = spec.loader()
@@ -200,6 +212,9 @@ def run_dataset_seed(
         )
 
     rows: list[dict] = []
+    utility_prior = default_operation_utility(spec) if use_operation_utility else None
+    if utility_prior:
+        save_json(utility_prior, output_dir / "raw" / f"{prefix}_operation_utility.json")
 
     start = time.time()
     clean_reference = evaluate_model(X_train, y_train, X_test, y_test, model_type=model_type)
@@ -406,6 +421,7 @@ def run_dataset_seed(
             planner_fn=llm_planner,
             use_repair_memory=True,
             rank_candidates=rank_llm_candidates,
+            operation_utility=utility_prior,
         )
         llm_single = evaluate_model(X_llm_single, y_llm_single, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_single, output_dir / "raw" / f"{prefix}_llm_single_agent_ledger.json")
@@ -445,6 +461,7 @@ def run_dataset_seed(
             planner_fn=llm_planner,
             use_repair_memory=True,
             rank_candidates=rank_llm_candidates,
+            operation_utility=utility_prior,
         )
         llm_nover = evaluate_model(X_llm_nover, y_llm_nover, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_nover, output_dir / "raw" / f"{prefix}_llm_no_verifier_ledger.json")
@@ -489,6 +506,8 @@ def run_dataset_seed(
             include_harmful_test=False,
             use_repair_memory=True,
             rank_candidates=rank_llm_candidates,
+            operation_utility=utility_prior,
+            use_pilot_verifier=use_pilot_verifier,
         )
         llm_det = evaluate_model(X_llm_det, y_llm_det, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_det, output_dir / "raw" / f"{prefix}_llm_planner_verifier_ledger.json")
@@ -534,6 +553,8 @@ def run_dataset_seed(
             use_downstream_objective=False,
             use_repair_memory=True,
             rank_candidates=rank_llm_candidates,
+            operation_utility=utility_prior,
+            use_pilot_verifier=False,
         )
         llm_no_down = evaluate_model(X_llm_no_down, y_llm_no_down, X_test, y_test, model_type=model_type)
         save_json(
@@ -581,6 +602,8 @@ def run_dataset_seed(
             include_harmful_test=True,
             use_repair_memory=True,
             rank_candidates=rank_llm_candidates,
+            operation_utility=utility_prior,
+            use_pilot_verifier=use_pilot_verifier,
         )
         llm_cm = evaluate_model(X_llm_cm, y_llm_cm, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_cm, output_dir / "raw" / f"{prefix}_llm_cleanmas_ledger.json")
@@ -625,6 +648,8 @@ def run_dataset_seed(
                 include_harmful_test=True,
                 use_repair_memory=False,
                 rank_candidates=rank_llm_candidates,
+                operation_utility=utility_prior,
+                use_pilot_verifier=use_pilot_verifier,
             )
             llm_no_mem = evaluate_model(X_llm_no_mem, y_llm_no_mem, X_test, y_test, model_type=model_type)
             save_json(ledger_llm_no_mem, output_dir / "raw" / f"{prefix}_llm_cleanmas_no_memory_ledger.json")
@@ -719,6 +744,16 @@ def build_dataset_specs(dataset_names: list[str]) -> list[DatasetSpec]:
                     corruptor=make_adult_dirty_train,
                     constraint_fn=adult_constraints,
                     sensitive_columns=("sex", "race"),
+                    operation_utility={
+                        "remove_duplicates::None": 0.05,
+                        "impute_missing::occupation": 0.04,
+                        "impute_missing::workclass": 0.04,
+                        "impute_missing::native-country": 0.02,
+                        "standardize_category::workclass": 0.01,
+                        "cap_outliers::hours-per-week": -0.08,
+                        "cap_outliers::fnlwgt": -0.04,
+                        "cap_outliers::education-num": -0.03,
+                    },
                 )
             )
         elif name == "credit_g":
@@ -729,6 +764,15 @@ def build_dataset_specs(dataset_names: list[str]) -> list[DatasetSpec]:
                     corruptor=make_generic_dirty_train,
                     constraint_fn=generic_numeric_constraints,
                     sensitive_columns=("personal_status",),
+                    operation_utility={
+                        "standardize_category::checking_status": 0.12,
+                        "cap_outliers::credit_amount": 0.08,
+                        "impute_missing::checking_status": 0.04,
+                        "impute_missing::credit_history": 0.04,
+                        "remove_duplicates::None": 0.03,
+                        "cap_outliers::duration": -0.02,
+                        "cap_outliers::age": -0.02,
+                    },
                 )
             )
         elif name.startswith("openml:"):
@@ -766,6 +810,8 @@ def main() -> None:
     parser.add_argument("--include-memory-ablation", action="store_true")
     parser.add_argument("--include-fairness-audit", action="store_true")
     parser.add_argument("--include-constraint-suggestions", action="store_true")
+    parser.add_argument("--disable-operation-utility", action="store_true")
+    parser.add_argument("--disable-pilot-verifier", action="store_true")
     args = parser.parse_args()
 
     output_dir = Path(args.output_dir)
@@ -805,6 +851,8 @@ def main() -> None:
                 "include_memory_ablation": args.include_memory_ablation,
                 "include_fairness_audit": args.include_fairness_audit,
                 "include_constraint_suggestions": args.include_constraint_suggestions,
+                "operation_utility": not args.disable_operation_utility,
+                "pilot_verifier": not args.disable_pilot_verifier,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
             },
@@ -827,6 +875,8 @@ def main() -> None:
                     include_memory_ablation=args.include_memory_ablation,
                     fairness_rows=fairness_rows if args.include_fairness_audit else None,
                     include_constraint_suggestions=args.include_constraint_suggestions,
+                    use_operation_utility=not args.disable_operation_utility,
+                    use_pilot_verifier=not args.disable_pilot_verifier,
                 )
             )
 
@@ -846,6 +896,8 @@ def main() -> None:
                 "include_memory_ablation": args.include_memory_ablation,
                 "include_fairness_audit": args.include_fairness_audit,
                 "include_constraint_suggestions": args.include_constraint_suggestions,
+                "operation_utility": not args.disable_operation_utility,
+                "pilot_verifier": not args.disable_pilot_verifier,
                 "load_failed": getattr(llm_planner, "load_failed", False),
                 "load_error": getattr(llm_planner, "last_error", ""),
                 "total_calls": getattr(llm_planner, "calls", 0),

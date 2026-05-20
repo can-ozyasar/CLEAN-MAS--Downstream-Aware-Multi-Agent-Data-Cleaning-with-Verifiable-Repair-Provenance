@@ -34,12 +34,36 @@ def candidate_outcome_key(candidate: dict) -> str:
     return json.dumps(payload, sort_keys=True, default=str)
 
 
+def utility_lookup_key(candidate: dict) -> str:
+    return f"{candidate.get('operation')}::{candidate.get('column')}"
+
+
+def lookup_candidate_utility(candidate: dict, operation_utility: dict | None = None) -> float:
+    if not operation_utility:
+        return 0.0
+    operation = str(candidate.get("operation"))
+    column = candidate.get("column")
+    keys = [
+        f"{operation}::{column}",
+        f"{operation}::*",
+        f"*::{column}",
+    ]
+    for key in keys:
+        if key in operation_utility:
+            try:
+                return float(operation_utility[key])
+            except Exception:
+                return 0.0
+    return 0.0
+
+
 def rank_repair_candidates(
     candidates: list[dict],
     X: pd.DataFrame,
     y: pd.Series,
     constraint_fn: Callable[[pd.DataFrame], dict[str, int]] | None = None,
     blocked_outcome_keys: set[str] | None = None,
+    operation_utility: dict | None = None,
 ) -> list[dict]:
     """Rank candidates using cheap, non-downstream signals.
 
@@ -75,8 +99,10 @@ def rank_repair_candidates(
             memory_penalty = 0.5 if outcome_key in blocked_outcome_keys else 0.0
             risk_penalty = RISK_PENALTY.get(str(candidate.get("risk", "medium")).lower(), 0.05)
             operation_prior = OPERATION_PRIOR.get(candidate.get("operation"), 0.0)
+            utility_score = lookup_candidate_utility(candidate, operation_utility)
             score = (
                 operation_prior
+                + utility_score
                 + 0.20 * float(constraint_reduction)
                 + min(0.15, edit_cost * 2.0)
                 - edit_cost
@@ -92,6 +118,8 @@ def rank_repair_candidates(
                 "risk_penalty": float(risk_penalty),
                 "memory_penalty": float(memory_penalty),
                 "no_effect_penalty": float(no_effect_penalty),
+                "utility_score": float(utility_score),
+                "utility_key": utility_lookup_key(candidate),
             }
         except Exception as exc:
             enriched["ranking"] = {
