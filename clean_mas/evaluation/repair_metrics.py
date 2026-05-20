@@ -135,3 +135,43 @@ def compute_cell_intervention_metrics(
         "duplicate_rows_removed": duplicate_rows_removed,
         "duplicate_row_removal_recall": float(duplicate_recall),
     }
+
+
+def compute_label_noise_flag_metrics(
+    ledger: list[dict] | None,
+    corruption_log: list[dict],
+) -> dict:
+    """Compute label-noise detection metrics separately from repair metrics."""
+    noisy_label_positions = {
+        int(entry["row_position"])
+        for entry in corruption_log
+        if entry.get("error_type") == "label_noise" and "row_position" in entry
+    }
+    flagged_positions: set[int] = set()
+    for entry in ledger or []:
+        candidate = entry.get("candidate") or {}
+        if candidate.get("operation") != "flag_label_noise":
+            continue
+        operation_info = entry.get("operation_info") or {}
+        for idx in operation_info.get("flagged_indices", []) or []:
+            try:
+                flagged_positions.add(int(idx))
+            except Exception:
+                continue
+
+    true_positive = len(noisy_label_positions & flagged_positions)
+    false_positive = len(flagged_positions - noisy_label_positions)
+    false_negative = len(noisy_label_positions - flagged_positions)
+    precision = true_positive / (true_positive + false_positive) if true_positive + false_positive else 0.0
+    recall = true_positive / (true_positive + false_negative) if true_positive + false_negative else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {
+        "label_noise_count": len(noisy_label_positions),
+        "flagged_label_count": len(flagged_positions),
+        "label_noise_flag_tp": true_positive,
+        "label_noise_flag_fp": false_positive,
+        "label_noise_flag_fn": false_negative,
+        "label_noise_flag_precision": float(precision),
+        "label_noise_flag_recall": float(recall),
+        "label_noise_flag_f1": float(f1),
+    }

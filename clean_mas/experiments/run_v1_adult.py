@@ -23,7 +23,7 @@ from clean_mas.corruption.injectors import make_adult_dirty_train
 from clean_mas.data.adult import load_adult
 from clean_mas.data.splits import make_train_validation_test_split
 from clean_mas.evaluation.modeling import evaluate_model
-from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics
+from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics, compute_label_noise_flag_metrics
 from clean_mas.experiments.clean_mas_loop import (
     run_clean_mas,
     run_single_agent_without_verifier,
@@ -104,9 +104,28 @@ def add_result(
                 "duplicate_extra_rows_after": 0,
                 "duplicate_rows_removed": 0,
                 "duplicate_row_removal_recall": 0.0,
+                "label_noise_count": 0,
+                "flagged_label_count": 0,
+                "label_noise_flag_tp": 0,
+                "label_noise_flag_fp": 0,
+                "label_noise_flag_fn": 0,
+                "label_noise_flag_precision": 0.0,
+                "label_noise_flag_recall": 0.0,
+                "label_noise_flag_f1": 0.0,
             }
         )
     rows.append(row)
+
+
+def compute_repair_metrics(
+    X_dirty: pd.DataFrame,
+    X_repaired: pd.DataFrame,
+    corruption_log: list[dict],
+    ledger: list[dict] | None = None,
+) -> dict:
+    metrics = compute_cell_intervention_metrics(X_dirty, X_repaired, corruption_log)
+    metrics.update(compute_label_noise_flag_metrics(ledger, corruption_log))
+    return metrics
 
 
 def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[dict]:
@@ -133,14 +152,14 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     start = time.time()
     X_std, y_std = standard_cleaning(X_dirty, y_dirty)
     standard = evaluate_model(X_std, y_std, X_test, y_test, model_type=model_type)
-    standard_repair = compute_cell_intervention_metrics(X_dirty, X_std, corruption_log)
+    standard_repair = compute_repair_metrics(X_dirty, X_std, corruption_log)
     add_result(rows, "Standard Cleaning", seed, standard, time.time() - start, repair_metrics=standard_repair)
 
     start = time.time()
     X_single, y_single, ledger_single = run_single_agent_without_verifier(X_dirty, y_dirty)
     single = evaluate_model(X_single, y_single, X_test, y_test, model_type=model_type)
     save_json(ledger_single, output_dir / "raw" / f"adult_seed_{seed}_single_agent_ledger.json")
-    single_repair = compute_cell_intervention_metrics(X_dirty, X_single, corruption_log)
+    single_repair = compute_repair_metrics(X_dirty, X_single, corruption_log, ledger_single)
     add_result(
         rows,
         "Single Agent without Verifier",
@@ -155,7 +174,7 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     X_nover, y_nover, ledger_nover = run_without_verifier(X_dirty, y_dirty)
     nover = evaluate_model(X_nover, y_nover, X_test, y_test, model_type=model_type)
     save_json(ledger_nover, output_dir / "raw" / f"adult_seed_{seed}_no_verifier_ledger.json")
-    nover_repair = compute_cell_intervention_metrics(X_dirty, X_nover, corruption_log)
+    nover_repair = compute_repair_metrics(X_dirty, X_nover, corruption_log, ledger_nover)
     add_result(
         rows,
         "Multi-agent without Verifier",
@@ -179,7 +198,7 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     )
     det = evaluate_model(X_det, y_det, X_test, y_test, model_type=model_type)
     save_json(ledger_det, output_dir / "raw" / f"adult_seed_{seed}_deterministic_planner_ledger.json")
-    det_repair = compute_cell_intervention_metrics(X_dirty, X_det, corruption_log)
+    det_repair = compute_repair_metrics(X_dirty, X_det, corruption_log, ledger_det)
     add_result(
         rows,
         "Deterministic Planner + Verifier",
@@ -207,7 +226,7 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
         ledger_no_down,
         output_dir / "raw" / f"adult_seed_{seed}_without_downstream_objective_ledger.json",
     )
-    no_down_repair = compute_cell_intervention_metrics(X_dirty, X_no_down, corruption_log)
+    no_down_repair = compute_repair_metrics(X_dirty, X_no_down, corruption_log, ledger_no_down)
     add_result(
         rows,
         "CLEAN-MAS without Downstream Objective",
@@ -231,7 +250,7 @@ def run_seed(seed: int, output_dir: Path, model_type: str = "logreg") -> list[di
     )
     cm = evaluate_model(X_cm, y_cm, X_test, y_test, model_type=model_type)
     save_json(ledger_cm, output_dir / "raw" / f"adult_seed_{seed}_cleanmas_ledger.json")
-    cm_repair = compute_cell_intervention_metrics(X_dirty, X_cm, corruption_log)
+    cm_repair = compute_repair_metrics(X_dirty, X_cm, corruption_log, ledger_cm)
     add_result(rows, "CLEAN-MAS Full", seed, cm, time.time() - start, ledger_cm, cm_repair)
 
     return rows
@@ -260,6 +279,11 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             cell_exact_repair_accuracy_mean=("cell_exact_repair_accuracy", "mean"),
             duplicate_row_removal_recall_mean=("duplicate_row_removal_recall", "mean"),
             duplicate_rows_removed_mean=("duplicate_rows_removed", "mean"),
+            label_noise_count_mean=("label_noise_count", "mean"),
+            flagged_label_count_mean=("flagged_label_count", "mean"),
+            label_noise_flag_precision_mean=("label_noise_flag_precision", "mean"),
+            label_noise_flag_recall_mean=("label_noise_flag_recall", "mean"),
+            label_noise_flag_f1_mean=("label_noise_flag_f1", "mean"),
             runtime_sec_mean=("runtime_sec", "mean"),
         )
         .reset_index()

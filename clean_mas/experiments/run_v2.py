@@ -25,7 +25,7 @@ from clean_mas.agents.profiling import profile_dataset
 from clean_mas.agents.quality import inspect_data_quality
 from clean_mas.evaluation.fairness import evaluate_subgroup_performance
 from clean_mas.evaluation.modeling import evaluate_model
-from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics
+from clean_mas.evaluation.repair_metrics import compute_cell_intervention_metrics, compute_label_noise_flag_metrics
 from clean_mas.agents.llm_planner import HuggingFaceLLMPlanner
 from clean_mas.experiments.clean_mas_loop import (
     run_clean_mas,
@@ -97,7 +97,26 @@ def empty_cell_metrics() -> dict:
         "duplicate_extra_rows_after": 0,
         "duplicate_rows_removed": 0,
         "duplicate_row_removal_recall": 0.0,
+        "label_noise_count": 0,
+        "flagged_label_count": 0,
+        "label_noise_flag_tp": 0,
+        "label_noise_flag_fp": 0,
+        "label_noise_flag_fn": 0,
+        "label_noise_flag_precision": 0.0,
+        "label_noise_flag_recall": 0.0,
+        "label_noise_flag_f1": 0.0,
     }
+
+
+def compute_repair_metrics(
+    X_dirty: pd.DataFrame,
+    X_repaired: pd.DataFrame,
+    corruption_log: list[dict],
+    ledger: list[dict] | None = None,
+) -> dict:
+    metrics = compute_cell_intervention_metrics(X_dirty, X_repaired, corruption_log)
+    metrics.update(compute_label_noise_flag_metrics(ledger, corruption_log))
+    return metrics
 
 
 def add_result(
@@ -233,7 +252,7 @@ def run_dataset_seed(
     start = time.time()
     X_std, y_std = standard_cleaning(X_dirty, y_dirty)
     standard = evaluate_model(X_std, y_std, X_test, y_test, model_type=model_type)
-    standard_repair = compute_cell_intervention_metrics(X_dirty, X_std, corruption_log)
+    standard_repair = compute_repair_metrics(X_dirty, X_std, corruption_log)
     add_result(
         rows,
         spec.name,
@@ -252,7 +271,7 @@ def run_dataset_seed(
         X_single, y_single, ledger_single = run_single_agent_without_verifier(X_dirty, y_dirty)
         single = evaluate_model(X_single, y_single, X_test, y_test, model_type=model_type)
         save_json(ledger_single, output_dir / "raw" / f"{prefix}_single_agent_ledger.json")
-        single_repair = compute_cell_intervention_metrics(X_dirty, X_single, corruption_log)
+        single_repair = compute_repair_metrics(X_dirty, X_single, corruption_log, ledger_single)
         add_result(
             rows,
             spec.name,
@@ -279,7 +298,7 @@ def run_dataset_seed(
         X_nover, y_nover, ledger_nover = run_without_verifier(X_dirty, y_dirty, max_repairs=max_repairs)
         nover = evaluate_model(X_nover, y_nover, X_test, y_test, model_type=model_type)
         save_json(ledger_nover, output_dir / "raw" / f"{prefix}_no_verifier_ledger.json")
-        nover_repair = compute_cell_intervention_metrics(X_dirty, X_nover, corruption_log)
+        nover_repair = compute_repair_metrics(X_dirty, X_nover, corruption_log, ledger_nover)
         add_result(
             rows,
             spec.name,
@@ -315,7 +334,7 @@ def run_dataset_seed(
         )
         det = evaluate_model(X_det, y_det, X_test, y_test, model_type=model_type)
         save_json(ledger_det, output_dir / "raw" / f"{prefix}_deterministic_planner_ledger.json")
-        det_repair = compute_cell_intervention_metrics(X_dirty, X_det, corruption_log)
+        det_repair = compute_repair_metrics(X_dirty, X_det, corruption_log, ledger_det)
         add_result(
             rows,
             spec.name,
@@ -352,7 +371,7 @@ def run_dataset_seed(
         )
         no_down = evaluate_model(X_no_down, y_no_down, X_test, y_test, model_type=model_type)
         save_json(ledger_no_down, output_dir / "raw" / f"{prefix}_without_downstream_objective_ledger.json")
-        no_down_repair = compute_cell_intervention_metrics(X_dirty, X_no_down, corruption_log)
+        no_down_repair = compute_repair_metrics(X_dirty, X_no_down, corruption_log, ledger_no_down)
         add_result(
             rows,
             spec.name,
@@ -388,7 +407,7 @@ def run_dataset_seed(
         )
         cm = evaluate_model(X_cm, y_cm, X_test, y_test, model_type=model_type)
         save_json(ledger_cm, output_dir / "raw" / f"{prefix}_cleanmas_ledger.json")
-        cm_repair = compute_cell_intervention_metrics(X_dirty, X_cm, corruption_log)
+        cm_repair = compute_repair_metrics(X_dirty, X_cm, corruption_log, ledger_cm)
         add_result(
             rows,
             spec.name,
@@ -425,7 +444,7 @@ def run_dataset_seed(
         )
         llm_single = evaluate_model(X_llm_single, y_llm_single, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_single, output_dir / "raw" / f"{prefix}_llm_single_agent_ledger.json")
-        llm_single_repair = compute_cell_intervention_metrics(X_dirty, X_llm_single, corruption_log)
+        llm_single_repair = compute_repair_metrics(X_dirty, X_llm_single, corruption_log, ledger_llm_single)
         calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
         add_result(
             rows,
@@ -465,7 +484,7 @@ def run_dataset_seed(
         )
         llm_nover = evaluate_model(X_llm_nover, y_llm_nover, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_nover, output_dir / "raw" / f"{prefix}_llm_no_verifier_ledger.json")
-        llm_nover_repair = compute_cell_intervention_metrics(X_dirty, X_llm_nover, corruption_log)
+        llm_nover_repair = compute_repair_metrics(X_dirty, X_llm_nover, corruption_log, ledger_llm_nover)
         calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
         add_result(
             rows,
@@ -511,7 +530,7 @@ def run_dataset_seed(
         )
         llm_det = evaluate_model(X_llm_det, y_llm_det, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_det, output_dir / "raw" / f"{prefix}_llm_planner_verifier_ledger.json")
-        llm_det_repair = compute_cell_intervention_metrics(X_dirty, X_llm_det, corruption_log)
+        llm_det_repair = compute_repair_metrics(X_dirty, X_llm_det, corruption_log, ledger_llm_det)
         calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
         add_result(
             rows,
@@ -561,7 +580,7 @@ def run_dataset_seed(
             ledger_llm_no_down,
             output_dir / "raw" / f"{prefix}_llm_without_downstream_objective_ledger.json",
         )
-        llm_no_down_repair = compute_cell_intervention_metrics(X_dirty, X_llm_no_down, corruption_log)
+        llm_no_down_repair = compute_repair_metrics(X_dirty, X_llm_no_down, corruption_log, ledger_llm_no_down)
         calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
         add_result(
             rows,
@@ -607,7 +626,7 @@ def run_dataset_seed(
         )
         llm_cm = evaluate_model(X_llm_cm, y_llm_cm, X_test, y_test, model_type=model_type)
         save_json(ledger_llm_cm, output_dir / "raw" / f"{prefix}_llm_cleanmas_ledger.json")
-        llm_cm_repair = compute_cell_intervention_metrics(X_dirty, X_llm_cm, corruption_log)
+        llm_cm_repair = compute_repair_metrics(X_dirty, X_llm_cm, corruption_log, ledger_llm_cm)
         calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
         add_result(
             rows,
@@ -653,7 +672,7 @@ def run_dataset_seed(
             )
             llm_no_mem = evaluate_model(X_llm_no_mem, y_llm_no_mem, X_test, y_test, model_type=model_type)
             save_json(ledger_llm_no_mem, output_dir / "raw" / f"{prefix}_llm_cleanmas_no_memory_ledger.json")
-            llm_no_mem_repair = compute_cell_intervention_metrics(X_dirty, X_llm_no_mem, corruption_log)
+            llm_no_mem_repair = compute_repair_metrics(X_dirty, X_llm_no_mem, corruption_log, ledger_llm_no_mem)
             calls, failures = planner_call_delta(llm_planner, before_calls, before_failures)
             add_result(
                 rows,
@@ -707,6 +726,11 @@ def make_summary(results: pd.DataFrame) -> pd.DataFrame:
             cell_exact_repair_accuracy_mean=("cell_exact_repair_accuracy", "mean"),
             duplicate_row_removal_recall_mean=("duplicate_row_removal_recall", "mean"),
             duplicate_rows_removed_mean=("duplicate_rows_removed", "mean"),
+            label_noise_count_mean=("label_noise_count", "mean"),
+            flagged_label_count_mean=("flagged_label_count", "mean"),
+            label_noise_flag_precision_mean=("label_noise_flag_precision", "mean"),
+            label_noise_flag_recall_mean=("label_noise_flag_recall", "mean"),
+            label_noise_flag_f1_mean=("label_noise_flag_f1", "mean"),
             llm_calls_mean=("llm_calls", "mean"),
             llm_failures_mean=("llm_failures", "mean"),
             runtime_sec_mean=("runtime_sec", "mean"),
